@@ -1,2 +1,108 @@
-# Nupi-AI
-Nupi-AI app for Akash development
+# NUPI AI — UI prototype
+
+Internal Claude chat dashboard for the NUPI team. **This stage is UI only:**
+every screen and flow works against mock data in the browser. There is no
+database, no real Google login and no Anthropic API key yet. Those are wired
+in after the UI is approved.
+
+## Run it
+
+```bash
+pnpm install
+pnpm dev
+```
+
+Open <http://localhost:3000>. Data lives in your browser's localStorage under
+the key `nupi-ai-prototype`; use **Prototype → Reset all data** to start fresh.
+
+## What's in the UI
+
+- **Landing (`/`)** with a one-time animated splash, hero stage of the seven mascots, how-it-works, team cards and privacy.
+- **Onboarding (`/signup`)**: pick a team (the mascot steps forward and offers playable demo chips), mock Google sign-in restricted to the company domain, details form.
+- **Waiting (`/waiting`)**: mascot holding the ticket, request timeline, skills preview.
+- **Chat (`/chat`)**: floating sidebar, welcome state with suggestion cards, streaming replies with the team mascot, skill chips, **slash commands** (type `/` in the composer, arrows + Enter), a **model switcher** with Fable / Opus / Sonnet / Haiku cards (Founders can switch per chat), files panel, and a per-team **guided tour** whose last step runs a live demo.
+- **Admin**, **Settings**, **Privacy** and the out-of-credit **Paused** screen, all in light and dark.
+
+Brand: the official NUPI mark is `public/brand/nupi-mark.png` (from nupi.co.in) and the palette follows it (navy ink, teal signature). Fonts are Sora (headings) and Plus Jakarta Sans (body). 3D icons in `public/icons3d` come from Microsoft's Fluent 3D emoji set (MIT licence).
+
+Mascot art lives in `public/mascots/<type>.png` (founder, legal, marketing, sales, hr, qa, finance). Hidden prompts in `src/lib/seed/seed.json` carry NUPI company facts taken from nupi.co.in (IRIS, AURA, MANDI, Offers Engine, Retail Intelligence) and each team has eight or nine slash-command skills with full prompt templates, including `/write-prompt` for everyone and Reel, LinkedIn, Instagram and X skills for Marketing. System prompts follow a fixed structure: role, audience, tone, company facts, always/never, output patterns, quality bar, universal rules.
+
+## Models
+
+Everyone can switch models per chat among Opus, Sonnet and Haiku. Fable is available to Founders only; this is enforced in `modelsFor()` and never advertised in the UI.
+
+## Credits model
+
+- Every account waits for admin approval after its first Google sign-in, returning or not.
+- **Type settings** holds a monthly budget per team; the seven budgets must fit inside the $200 company credit.
+- **Approvals** asks the admin to assign a per-person monthly credit from the team's unassigned budget (presets, "all remaining", validated against the limit).
+- **Credit allocation** (admin): the monthly company credit is editable at the top (default $200); sliders split it across teams; budgets cannot drop below what is already assigned to members.
+- **Users by type** shows each person's spend against their credit, an **Access** toggle (off = signed out immediately, login blocked, enables Delete) and a **Credits** toggle (paused = access kept, spending stopped). Click the credit cell to change the amount.
+- In chat, a paused or exhausted credit disables the composer with a plain message; the chats stay readable.
+
+## The Prototype panel (bottom-right)
+
+Exists only in this stage and is removed with the real backend.
+
+- **Act as** — jump into any seeded account (admin, each team, a pending user, a switched-off user) or log out.
+- **Simulate monthly credit used** — 50% / 85% (warning banner) / 100% (hard stop with sleeping mascot).
+- **Reset all data** — restores the seed.
+
+## What to test
+
+1. **Sign-up:** `/signup` → pick a team → *Continue with Google* (mock picker) → use a new `@nupipay.com` address → details form → *Waiting for approval*. Try a non-company email to see the domain refusal.
+2. **Approve:** Prototype → act as *Akash Tripathi (Admin)* → Admin → Approvals → approve the new person. Then act as that person: they land in chat.
+3. **Switch off / delete:** Admin → Users by type → toggle someone off (confirm step). If you are acting as them in another tab they are bounced to sign-in. Delete is only enabled while off.
+4. **Chat:** streaming reply (fake, word by word), Stop button, Regenerate, Edit last message, copy reply, copy code block, thumbs up/down, attach files (chips + right panel), skill pills (click with text in the box to run immediately, or click first then paste).
+5. **History:** auto titles, search (titles and bodies), rename, pin, delete with confirm. Each user only ever sees their own chats.
+6. **Board Member** can switch model per chat from the top bar; other types see a fixed badge.
+7. **Admin → Credit usage** chart, **Type settings** (edit prompt, model, length, file upload, add/rename/disable/delete skills).
+8. **Settings:** personal instructions, theme (device / light / dark), log out everywhere.
+9. **Mobile:** sidebar becomes a drawer; composer stays at the bottom.
+
+## Where things live
+
+| Path | Purpose |
+|---|---|
+| `src/lib/types.ts` | Domain types (map 1:1 to future Supabase tables) |
+| `src/lib/user-types.ts` | Seven types: labels, mascots, accent colours, model defaults, company constants |
+| `src/lib/seed/seed.json` | Hidden prompts + prebuilt skills per type (editable by Admin in-app) |
+| `src/lib/seed/users.ts` | Seed users, chats, usage |
+| `src/lib/store.ts` | Mock store (zustand + localStorage). Each action is shaped like the future Supabase call |
+| `src/lib/mock/stream.ts` | Fake streaming engine; replaced by `/api/chat` + Anthropic SDK |
+| `src/components/mascot/mascot.tsx` | Mascot placeholder; swap the body for the real WebP renders |
+| `src/app/signup`, `waiting`, `chat`, `settings`, `admin/*`, `privacy`, `paused` | Pages |
+
+## Next stage (not started)
+
+Supabase project + schema with RLS, Google provider, `/api/chat` streaming route
+with the hidden prompt, server-side credit and daily caps, Resend emails,
+Storage uploads, then Vercel. See `nupi-ai` spec for details.
+
+## Running against Postgres (current state)
+
+Users, approvals, chats, messages, settings, skills and usage now live in Postgres, in a dedicated schema `nupi_ai`. Attachment bytes still stay in the browser until object storage is wired.
+
+```bash
+pnpm db:migrate          # applies db/migrations/*.sql once each (additive only, refuses DROP/TRUNCATE/public.*)
+SEED_DEMO=1 pnpm db:seed # roles, screens, models, teams, skills, settings, bootstrap admins (+ demo people)
+pnpm dev
+```
+
+`.env.local` (gitignored, never commit):
+
+| Variable | Purpose |
+| --- | --- |
+| `DATABASE_URL` | Postgres connection string. Only the `nupi_ai` schema is used. |
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_WORKSPACE_ID` | Server-only model access. |
+| `NEXT_PUBLIC_GOOGLE_CLIENT_ID` | Google Identity Services button on `/signup`; the server verifies the ID token against it. |
+| `NEXT_PUBLIC_GOOGLE_SIGNIN=off` | Sign-in button opens a test-account picker backed by `/api/auth/dev` (never active in production). Remove once Google allows the origin. |
+| `NEXT_PUBLIC_ADMIN_EMAILS` | Emails seeded as approved Founder admins. |
+
+### Schema
+
+`db/migrations/0001_base_from_cto.sql` is the CTO's base (roles, screens, users, models, quota, request logs, ledger), unchanged except for the schema name. `0002_nupi_ai_extensions.sql` adds teams (`user_type_master`), skills, chats, messages, attachments, sessions, company settings, an admin audit log, and Google/approval columns on `users_master`. Credits are tracked in USD alongside the token columns; `ai_request_logs` is the authoritative spend record.
+
+### Roles
+
+`Admin` (founders only, assigns roles), `SubAdmin` (everything an admin does except roles), `Member`. Every admin action is written to `admin_audit_log`.
