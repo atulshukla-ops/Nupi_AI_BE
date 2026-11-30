@@ -419,6 +419,53 @@ test("a switched-off person gets no session", async () => {
   assert.equal((await s.json("GET", "/api/files")).status, 401);
 });
 
+// ---------- long chats ----------
+test("opening a chat loads its messages; the start-up call no longer carries them", async () => {
+  const s = await as("priya.menon@nupipay.com");
+  const chat = await newChat(s);
+  await send(s, { chatId: chat, content: "a searchable zebracorn fact" });
+  const b = (await s.json<Record<string, unknown>>("GET", "/api/bootstrap")).body;
+  assert.equal(b.messages, undefined);
+  const list = await s.json<{ messages: { role: string; content: string }[] }>("GET", `/api/chats/${chat}/messages`);
+  assert.deepEqual(list.body.messages.map((m) => m.role), ["user", "assistant"]);
+  const rahul = await as("rahul.verma@nupipay.com");
+  assert.equal((await rahul.json("GET", `/api/chats/${chat}/messages`)).status, 404);
+});
+
+test("search finds a chat by words inside its messages, only among the person's own chats", async () => {
+  const s = await as("priya.menon@nupipay.com");
+  const found = await s.json<{ chatIds: string[] }>("GET", "/api/chats/search?q=ZEBRACORN");
+  assert.equal(found.body.chatIds.length, 1);
+  assert.deepEqual((await s.json<{ chatIds: string[] }>("GET", "/api/chats/search?q=100%25_no_such")).body.chatIds, [], "wildcard characters are treated as text");
+  const rahul = await as("rahul.verma@nupipay.com");
+  assert.deepEqual((await rahul.json<{ chatIds: string[] }>("GET", "/api/chats/search?q=zebracorn")).body.chatIds, []);
+});
+
+test("a long chat is summarised once past the model's limit; originals are kept; the summary is charged", async () => {
+  const admin = await as("admin@nupipay.com"), s = await as("meera.iyer@nupipay.com");
+  assert.equal((await admin.json("PATCH", "/api/admin/models/claude-haiku-5-5", { compactionTrigger: 10 })).status, 400, "the API's minimum is 50,000");
+  assert.equal((await admin.json("PATCH", "/api/admin/models/claude-haiku-5-5", { compactionTrigger: 50_000 })).status, 200);
+  const chat = await newChat(s, "claude-haiku-5-5");
+  const big = "lorem ipsum ".repeat(10_000); // about 30,000 tokens
+  const one = await send(s, { chatId: chat, model: "claude-haiku-5-5", content: big });
+  assert.equal(one.status, "complete", JSON.stringify(one).slice(0, 300));
+  const two = await send(s, { chatId: chat, model: "claude-haiku-5-5", content: big });
+  assert.match(two.text, /turns=3 /);
+  const [reply] = await rows<{ blocks: { type: string }[] | null }>(`SELECT content_blocks AS blocks FROM chat_messages WHERE chat_messages_id=$1::bigint`, [two.messageId]);
+  assert.deepEqual(reply.blocks?.map((b) => b.type), ["compaction", "text"], "the summary is stored with the reply that produced it");
+  const [u1] = await usageOf(one.messageId!), [u2] = await usageOf(two.messageId!);
+  assert.ok(u2.request_tokens > u1.request_tokens * 2, "the summarising pass is counted and charged");
+
+  const three = await send(s, { chatId: chat, model: "claude-haiku-5-5", content: "what did we say at the start?" });
+  assert.match(three.text, /turns=2 /, "the next request starts from the summary instead of the whole history");
+  const [u3] = await usageOf(three.messageId!);
+  assert.ok(u3.request_tokens < u1.request_tokens, "and is far smaller");
+  const [{ n }] = await rows<{ n: string }>(`SELECT count(*) AS n FROM chat_messages WHERE chat_master_id=$1::bigint AND is_deleted=false AND length(content) > 100000`, [chat]);
+  assert.equal(n, "2", "the original long messages are still stored in full");
+  assert.equal((await s.json<{ messages: unknown[] }>("GET", `/api/chats/${chat}/messages`)).body.messages.length, 6, "and still shown");
+  await admin.json("PATCH", "/api/admin/models/claude-haiku-5-5", { compactionTrigger: null });
+});
+
 // ---------- admin ----------
 test("admin changes are checked and logged", async () => {
   const admin = await as("admin@nupipay.com");

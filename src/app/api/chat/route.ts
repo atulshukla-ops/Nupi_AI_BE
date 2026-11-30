@@ -33,7 +33,7 @@ import { checkAndEstimate, holdReservation } from "@/server/billing/reserve";
 import { attemptsFromApi, costUsd as costOf, estimatedUsage, priceAttempts, pricesFromRow, promptTokens, type Prices, type TokenUsage } from "@/server/billing/pricing";
 import { chatSend, parseBody } from "@/server/schemas";
 import { generationSlot, rateLimit, trackGeneration, untrackGeneration } from "@/server/guard";
-import { buildUserBlocks, fileRefIds, replyStatus, toMessages } from "@/server/chat/prompt";
+import { buildUserBlocks, COMPACTION_INSTRUCTIONS, fileRefIds, replyStatus, toMessages, type StoredBlock } from "@/server/chat/prompt";
 import { attachFiles, resolveFileBlocks } from "@/server/files/service";
 
 export const runtime = "nodejs";
@@ -69,8 +69,8 @@ export async function POST(req: Request) {
     release = await generationSlot();
     const chat = await loadChat(body.chatId, me.id);
     if (!chat) throw new HttpError(404, "Chat not found");
-    const model = await one<{ model_code: string; founder_only: boolean; input_price_per_1m: string; output_price_per_1m: string; cache_read_price_per_1m: string; cache_write_5m_price_per_1m: string; cache_write_1h_price_per_1m: string; long_prompt_threshold: number | null; long_prompt_multiplier: string }>(
-      `SELECT model_code, founder_only, input_price_per_1m, output_price_per_1m, cache_read_price_per_1m, cache_write_5m_price_per_1m, cache_write_1h_price_per_1m, long_prompt_threshold, long_prompt_multiplier FROM ai_model_master WHERE model_code=$1 AND is_deleted=false AND is_active=true`, [body.model]);
+    const model = await one<{ model_code: string; founder_only: boolean; input_price_per_1m: string; output_price_per_1m: string; cache_read_price_per_1m: string; cache_write_5m_price_per_1m: string; cache_write_1h_price_per_1m: string; long_prompt_threshold: number | null; long_prompt_multiplier: string; compaction_trigger: number | null }>(
+      `SELECT model_code, founder_only, input_price_per_1m, output_price_per_1m, cache_read_price_per_1m, cache_write_5m_price_per_1m, cache_write_1h_price_per_1m, long_prompt_threshold, long_prompt_multiplier, compaction_trigger FROM ai_model_master WHERE model_code=$1 AND is_deleted=false AND is_active=true`, [body.model]);
     if (!model) throw new HttpError(400, "Unknown model");
     if (model.founder_only && me.type !== "founder") throw new HttpError(403, "That model is not available for your team");
 
@@ -163,6 +163,8 @@ export async function POST(req: Request) {
         let unpriced = false;
         let stopReason: string | null = null;
         let errorMsg: string | null = null;
+        /** Set when the provider summarised the older conversation in this reply. */
+        let summary: StoredBlock | null = null;
         const send = (o: unknown) => { try { controller.enqueue(line(o)); } catch { /* the browser went away */ } };
         send({ t: "start", messageId: turn.assistantId, userMessageId: turn.userMessageId });
         try {
@@ -172,18 +174,29 @@ export async function POST(req: Request) {
           messages = toMessages(rows, await resolveFileBlocks(me.id, fileRefIds(rows)));
           const common = { model: model.model_code, max_tokens: 16000, system: system.length ? system : undefined, messages, cache_control: { type: "ephemeral" as const } };
           const onText = (text: string) => { acc += text; send({ t: "text", text }); };
+          // Optional features, each behind its own beta flag:
+          //  - fallback: another model answers when this one declines (not offered for Haiku)
+          //  - compaction: past the model's trigger, the provider summarises the older conversation
+          const fallback = model.model_code !== "claude-haiku-5-5";
+          const compact = model.compaction_trigger;
           let final: Anthropic.Message | Anthropic.Beta.BetaMessage;
-          if (model.model_code === "claude-haiku-5-5") {
+          if (!fallback && !compact) {
             const s = client.messages.stream(common);
             abort.signal.addEventListener("abort", () => s.abort(), { once: true });
             s.on("text", onText);
             final = await s.finalMessage();
           } else {
-            const s = client.beta.messages.stream({ ...common, betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" });
+            const s = client.beta.messages.stream({
+              ...common,
+              betas: [...(fallback ? ["server-side-fallback-2026-07-01"] : []), ...(compact ? ["compact-2026-01-12"] : [])],
+              ...(fallback ? { fallbacks: "default" as const } : {}),
+              ...(compact ? { context_management: { edits: [{ type: "compact_20260112" as const, trigger: { type: "input_tokens" as const, value: compact }, instructions: COMPACTION_INSTRUCTIONS }] } } : {}),
+            });
             abort.signal.addEventListener("abort", () => s.abort(), { once: true });
             s.on("text", onText);
             final = await s.finalMessage();
           }
+          summary = ((final.content as { type: string }[]).find((b) => b.type === "compaction") as StoredBlock | undefined) ?? null;
           stopReason = final.stop_reason;
           if (final.stop_reason === "refusal") onText("\n\n_I can't help with that request._");
           // One price per attempt: when a fallback model took over, its tokens are billed at its own prices.
@@ -204,7 +217,8 @@ export async function POST(req: Request) {
         const charged = !!(acc || usage);
         try {
           await finishReply(
-            { messageId: turn.assistantId, content, status, stopReason },
+            // A summary is stored with the reply and sent back unchanged; later requests start from it.
+            { messageId: turn.assistantId, content, status, stopReason, contentBlocks: summary && acc && !errorMsg ? [summary, { type: "text", text: acc }] : null },
             charged ? { userId: me.id, model: model.model_code, servedModel, usage: est, costUsd, status: stopped ? "stopped" : errorMsg ? "error" : usage && !unpriced ? "ok" : "estimated" } : null,
           );
         } catch (e) { console.error("saving the reply failed", e); }

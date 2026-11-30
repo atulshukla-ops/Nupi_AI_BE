@@ -120,8 +120,6 @@ const MSG_SQL = `SELECT m.chat_messages_id, m.chat_master_id, m.role, m.content,
   (SELECT json_agg(json_build_object('id', a.chat_attachments_id::text, 'name', a.file_name, 'size', a.size_bytes, 'mime', a.mime_type)) FROM chat_attachments a WHERE a.chat_messages_id=m.chat_messages_id AND a.is_deleted=false) AS attachments
   FROM chat_messages m LEFT JOIN ai_model_master am ON am.ai_model_master_id=m.ai_model_master_id`;
 
-export const listMessagesForUser = async (userId: string) =>
-  (await q<MsgRow>(`${MSG_SQL} JOIN chat_master c ON c.chat_master_id=m.chat_master_id WHERE c.users_master_id=$1::bigint AND c.is_deleted=false AND m.is_deleted=false ORDER BY m.created_on, m.chat_messages_id`, [userId])).map(toMessage);
 export const listMessages = async (chatId: string) =>
   (await q<MsgRow>(`${MSG_SQL} WHERE m.chat_master_id=$1::bigint AND m.is_deleted=false ORDER BY m.created_on, m.chat_messages_id`, [chatId])).map(toMessage);
 export const loadMessage = async (id: string) => { const r = await one<MsgRow>(`${MSG_SQL} WHERE m.chat_messages_id=$1::bigint`, [id]); return r ? toMessage(r) : null; };
@@ -144,6 +142,17 @@ export async function insertMessage(a: NewMessage) {
     await q(`UPDATE chat_master SET last_message_on=now(), modified_on=now(), modified_by=$2::bigint WHERE chat_master_id=$1::bigint`, [a.chatId, a.userId]);
     return (await loadMessage(id))!;
   });
+}
+
+/** Chats whose title or messages contain the text (case-insensitive), newest first. */
+export async function searchChats(userId: string, text: string): Promise<string[]> {
+  const like = `%${text.replace(/[\\%_]/g, (c) => "\\" + c)}%`;
+  const r = await q<{ id: string }>(`
+    SELECT c.chat_master_id AS id FROM chat_master c
+    WHERE c.users_master_id=$1::bigint AND c.is_deleted=false
+      AND (c.title ILIKE $2 OR EXISTS (SELECT 1 FROM chat_messages m WHERE m.chat_master_id=c.chat_master_id AND m.is_deleted=false AND m.content ILIKE $2))
+    ORDER BY COALESCE(c.last_message_on, c.created_on) DESC LIMIT 50`, [userId, like]);
+  return r.map((x) => x.id);
 }
 
 /** The conversation as the model should see it: stored blocks for user turns, text for replies. */
@@ -198,7 +207,11 @@ export const monthUsageFor = async (userId: string) => (await q<UsageRow>(`${USA
 
 export { spendSnapshot } from "./billing/reserve";
 
-export interface ReplyOutcome { messageId: string; content: string; status: "complete" | "stopped" | "truncated" | "error"; stopReason: string | null }
+export interface ReplyOutcome {
+  messageId: string; content: string; status: "complete" | "stopped" | "truncated" | "error"; stopReason: string | null;
+  /** Set only when the provider returned a summary of the earlier conversation with this reply. */
+  contentBlocks?: StoredBlock[] | null;
+}
 
 /**
  * Finishes a reply: saves its text and state and settles its budget
@@ -209,8 +222,8 @@ export interface ReplyOutcome { messageId: string; content: string; status: "com
  */
 export async function finishReply(reply: ReplyOutcome, charge: Omit<Settlement, "messageId" | "stopReason"> | null) {
   await withTransaction(async () => {
-    await q(`UPDATE chat_messages SET content=$2, is_stopped=$3, status=$4, stop_reason=$5, modified_on=now() WHERE chat_messages_id=$1::bigint`,
-      [reply.messageId, reply.content, reply.status === "stopped" || reply.status === "error", reply.status, reply.stopReason]);
+    await q(`UPDATE chat_messages SET content=$2, is_stopped=$3, status=$4, stop_reason=$5, content_blocks=$6::jsonb, modified_on=now() WHERE chat_messages_id=$1::bigint`,
+      [reply.messageId, reply.content, reply.status === "stopped" || reply.status === "error", reply.status, reply.stopReason, reply.contentBlocks?.length ? JSON.stringify(reply.contentBlocks) : null]);
     await settle(reply.messageId, charge ? { ...charge, messageId: reply.messageId, stopReason: reply.stopReason } : null);
   });
 }

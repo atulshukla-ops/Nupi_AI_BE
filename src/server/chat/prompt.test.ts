@@ -100,3 +100,30 @@ test("reply status follows what happened", () => {
   assert.equal(replyStatus({ stopped: true, errored: false, stopReason: null }), "stopped");
   assert.equal(replyStatus({ stopped: false, errored: true, stopReason: null }), "error");
 });
+
+test("a summary replaces everything before it and is sent back unchanged", () => {
+  const summary = { type: "compaction" as const, content: "SUMMARY of 4 earlier messages" };
+  const rows = [
+    row("1", "user", "long ago"), row("2", "assistant", "old reply"),
+    row("3", "user", "the question that crossed the limit"),
+    row("4", "assistant", "reply with summary", { contentBlocks: [summary, text("reply with summary")] }),
+    row("5", "user", "next question"),
+  ];
+  const m = toMessages(rows);
+  assert.equal(m.length, 2, "everything before the summary is left out");
+  assert.deepEqual(m[0], { role: "assistant", content: [summary, text("reply with summary")] });
+  assert.deepEqual(m[1], { role: "user", content: [text("next question")] });
+});
+
+test("the latest summary wins, and a summary in a failed reply is ignored", () => {
+  const s1 = { type: "compaction" as const, content: "first" }, s2 = { type: "compaction" as const, content: "second" };
+  const rows = [
+    row("1", "user", "a"), row("2", "assistant", "r1", { contentBlocks: [s1, text("r1")] }),
+    row("3", "user", "b"), row("4", "assistant", "r2", { contentBlocks: [s2, text("r2")] }),
+    row("5", "user", "c"), row("6", "assistant", "broken", { status: "error", contentBlocks: [{ type: "compaction", content: "bad" }, text("broken")] }),
+    row("7", "user", "d"),
+  ];
+  const m = toMessages(rows);
+  assert.deepEqual((m[0].content as unknown[])[0], s2);
+  assert.deepEqual(m.map((x) => x.role), ["assistant", "user"], "the two trailing user turns merge; the failed reply is skipped");
+});

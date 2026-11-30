@@ -15,7 +15,17 @@ export type Block = Anthropic.ContentBlockParam;
 export type TextBlock = Anthropic.TextBlockParam;
 /** Our own stored form of an attached file: the id of its chat_attachments row. */
 export interface FileRef { type: "file_ref"; id: string }
-export type StoredBlock = Block | FileRef;
+/** The provider's summary of the earlier conversation, stored exactly as it was returned. */
+export interface CompactionBlock { type: "compaction"; [key: string]: unknown }
+export type StoredBlock = Block | FileRef | CompactionBlock;
+
+export const COMPACTION_INSTRUCTIONS = [
+  "Write a summary of the conversation so far that will replace it. The assistant will continue the conversation from your summary alone, so it must lose nothing that matters.",
+  "Keep, exactly as written: names of people, companies and products; numbers, amounts, dates and deadlines; decisions that were made and who made them; instructions and preferences the user gave; open questions and unfinished tasks; the titles of attached documents and the facts taken from them.",
+  "Keep the latest state of any draft, table or piece of code being worked on in full, not a description of it.",
+  "Leave out greetings, repetition and wording that was later replaced.",
+  "Do not call any tools. Reply with the summary only.",
+].join("\n");
 
 export const PLACEHOLDER = "{pasted text}";
 export const FILE_REMOVED_NOTE = "[A file was attached to this message and has since been deleted by the user. Its contents are not available.]";
@@ -46,7 +56,7 @@ export interface HistoryRow {
 /** Every file referenced anywhere in the conversation. */
 export function fileRefIds(rows: HistoryRow[]): string[] {
   const ids = new Set<string>();
-  for (const r of rows) for (const b of r.contentBlocks ?? []) if (b.type === "file_ref") ids.add(b.id);
+  for (const r of rows) for (const b of r.contentBlocks ?? []) if (b.type === "file_ref") ids.add((b as FileRef).id);
   return [...ids];
 }
 
@@ -61,13 +71,16 @@ const REPLAYABLE = new Set(["complete", "stopped", "truncated"]);
  */
 export function toMessages(rows: HistoryRow[], files: ReadonlyMap<string, Block> = new Map()): Anthropic.MessageParam[] {
   const out: Anthropic.MessageParam[] = [];
-  for (const r of rows) {
+  // A reply that carries a summary stands for everything before it: start there.
+  const from = rows.findLastIndex((r) => r.role === "assistant" && REPLAYABLE.has(r.status) && !!r.contentBlocks?.some((b) => b.type === "compaction"));
+  for (const r of from >= 0 ? rows.slice(from) : rows) {
     let blocks: Block[];
     if (r.role === "assistant") {
       if (!REPLAYABLE.has(r.status) || !r.content.trim()) continue;
-      blocks = [{ type: "text", text: r.content }];
+      // Only a reply with a summary has stored blocks; they are sent back exactly as received.
+      blocks = r.contentBlocks?.length ? (r.contentBlocks as unknown as Block[]) : [{ type: "text", text: r.content }];
     } else if (r.contentBlocks?.length) {
-      blocks = r.contentBlocks.map((b): Block => (b.type === "file_ref" ? files.get(b.id) ?? { type: "text", text: FILE_REMOVED_NOTE } : b));
+      blocks = r.contentBlocks.map((b): Block => (b.type === "file_ref" ? files.get((b as FileRef).id) ?? { type: "text", text: FILE_REMOVED_NOTE } : (b as Block)));
     } else blocks = [{ type: "text", text: r.content || "(empty)" }];
 
     // Two turns in a row from the same side (a failed reply in between) become one turn.

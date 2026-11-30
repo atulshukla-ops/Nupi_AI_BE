@@ -16,7 +16,10 @@ import "server-only";
 import type Anthropic from "@anthropic-ai/sdk";
 
 type Msg = Anthropic.MessageParam;
-interface Params { model: string; system?: string | Anthropic.TextBlockParam[]; messages: Msg[] }
+interface Params {
+  model: string; system?: string | Anthropic.TextBlockParam[]; messages: Msg[];
+  context_management?: { edits?: { type: string; trigger?: { value?: number } }[] };
+}
 
 const blocks = (m: Msg) => (typeof m.content === "string" ? [{ type: "text" as const, text: m.content }] : m.content);
 const chars = (p: Params) =>
@@ -53,6 +56,16 @@ function fakeStream(p: Params) {
     const w5m = Math.max(0, total - read - w1h - 10);
     const usage = { input_tokens: 10, output_tokens: out, cache_read_input_tokens: read, cache_creation_input_tokens: w1h + w5m, cache_creation: { ephemeral_5m_input_tokens: w5m, ephemeral_1h_input_tokens: w1h } };
     const fallback = lastText.includes("[fallback]");
+    // Like the real API: past the trigger, the older conversation is summarised and the summary comes back with the reply.
+    const trigger = p.context_management?.edits?.find((e) => e.type === "compact_20260112")?.trigger?.value;
+    if (trigger && total > trigger) {
+      return {
+        id: "msg_fake", type: "message", role: "assistant", model: p.model,
+        content: [{ type: "compaction", content: `SUMMARY of ${p.messages.length - 1} earlier messages` }, { type: "text", text, citations: null }],
+        stop_reason: "end_turn", stop_sequence: null,
+        usage: { ...usage, iterations: [{ type: "compaction", input_tokens: total, output_tokens: 200 }, { type: "message", model: p.model, ...usage }] },
+      } as unknown as Anthropic.Message;
+    }
     return {
       id: "msg_fake", type: "message", role: "assistant", model: fallback ? "claude-opus-5-5" : p.model,
       content: [{ type: "text", text, citations: null }],

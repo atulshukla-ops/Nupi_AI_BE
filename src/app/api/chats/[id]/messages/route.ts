@@ -1,8 +1,18 @@
 import { requireApproved, errorResponse, HttpError } from "@/server/auth";
-import { deleteMessagesFrom, loadChat, loadMessage } from "@/server/repo";
+import { deleteMessagesFrom, listMessages, loadChat, loadMessage } from "@/server/repo";
 import { parseId } from "@/server/schemas";
 export const runtime = "nodejs";
 type Ctx = { params: Promise<{ id: string }> };
+/** GET — the messages of one of the person's own chats, oldest first. Loaded when the chat is opened. */
+export async function GET(_req: Request, { params }: Ctx) {
+  try {
+    const me = await requireApproved();
+    const id = parseId((await params).id, "chat");
+    if (!(await loadChat(id, me.id))) throw new HttpError(404, "Chat not found");
+    return Response.json({ messages: await listMessages(id) });
+  } catch (e) { return errorResponse(e); }
+}
+
 /**
  * DELETE ?from=<messageId> — soft-deletes that message and everything after it.
  *
