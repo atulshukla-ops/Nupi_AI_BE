@@ -49,7 +49,10 @@ export const chatSend = z.strictObject({
   regenerate: z.boolean().default(false),
 });
 
-export const chatCreate = z.strictObject({ model: modelCode });
+export const chatCreate = z.strictObject({ model: modelCode, temporary: z.boolean().optional() });
+const memoryCategory = z.enum(["role", "project", "preference", "people", "task", "tool"]);
+export const memoryCreate = z.strictObject({ category: memoryCategory, content: z.string().min(1).max(200), pinned: z.boolean().optional() });
+export const memoryPatch = z.strictObject({ category: memoryCategory.optional(), content: z.string().min(1).max(200).optional(), pinned: z.boolean().optional() });
 export const chatPatch = z.strictObject({ title: z.string().min(1).max(300).optional(), pinned: z.boolean().optional(), model: modelCode.optional() });
 export const chatStop = z.strictObject({ messageId: id });
 export const messagePatch = z.strictObject({ rating: z.enum(["up", "down"]).nullable() });
@@ -59,7 +62,7 @@ export const googleSignIn = z.strictObject({ accessToken: z.string().min(1).max(
   .refine((b) => !!(b.accessToken || b.credential), "Missing Google token");
 export const devSignIn = z.strictObject({ email: z.email().max(255), name: z.string().max(200).optional(), type: userType.optional() });
 export const signupDetails = z.strictObject({ fullName: z.string().max(200).default(""), jobTitle: z.string().max(150).default(""), phone: z.string().max(50).default(""), reason: z.string().max(500).default("") });
-export const mePatch = z.strictObject({ personalInstructions: z.string().max(4000).optional(), tourDone: z.boolean().optional() });
+export const mePatch = z.strictObject({ personalInstructions: z.string().max(4000).optional(), tourDone: z.boolean().optional(), memoryEnabled: z.boolean().optional() });
 
 // ---------- admin ----------
 const money = z.number().finite().min(0).max(1_000_000);

@@ -35,6 +35,7 @@ import { chatSend, parseBody } from "@/server/schemas";
 import { generationSlot, rateLimit, trackGeneration, untrackGeneration } from "@/server/guard";
 import { buildUserBlocks, COMPACTION_INSTRUCTIONS, fileRefIds, replyStatus, toMessages, type StoredBlock } from "@/server/chat/prompt";
 import { attachFiles, resolveFileBlocks } from "@/server/files/service";
+import { memorySnapshot } from "@/server/memory/store";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -130,13 +131,14 @@ export async function POST(req: Request) {
     // ---- the cached prefix: most stable first ----
     // 1. The team prompt as it was when this chat started: the same bytes for every chat of the team
     //    started on that prompt, so one cache entry serves them all. Kept for an hour.
-    // 2. This person's instructions as they were when the chat started.
+    // 2. This person's instructions and what is remembered about them, both as they were when the chat started.
     // 3. The conversation; the top-level cache_control below moves a breakpoint to its end each turn.
     // Nothing that changes per request (dates, ids) may ever be added to these blocks.
-    const snap0 = await chatPromptSnapshot(chat.id, team?.system_prompt ?? "", me.personalInstructions?.trim() ?? "");
+    const snap0 = await chatPromptSnapshot(chat.id, team?.system_prompt ?? "", me.personalInstructions?.trim() ?? "", () => memorySnapshot(me.id));
     const system: Anthropic.TextBlockParam[] = [];
     if (snap0.teamPrompt.trim()) system.push({ type: "text", text: snap0.teamPrompt, cache_control: { type: "ephemeral", ttl: "1h" } });
-    if (snap0.instructions.trim()) system.push({ type: "text", text: `PERSONAL PREFERENCES OF THIS USER\n${snap0.instructions.trim()}` });
+    const personal = [snap0.instructions.trim() ? `PERSONAL PREFERENCES OF THIS USER\n${snap0.instructions.trim()}` : "", snap0.memory.trim()].filter(Boolean).join("\n\n");
+    if (personal) system.push({ type: "text", text: personal });
     const systemChars = system.reduce((n, b) => n + b.text.length, 0);
 
     // From here the reply owns the slot; the catch below must not free it a second time.

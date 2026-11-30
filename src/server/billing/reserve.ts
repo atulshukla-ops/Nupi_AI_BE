@@ -29,7 +29,7 @@ export interface Spend { userUsd: number; teamUsd: number; companyUsd: number; t
 export async function spendSnapshot(userId: string, type: UserType): Promise<Spend> {
   const r = await one<{ user_usd: string; team_usd: string; company_usd: string; today_msgs: string }>(`
     SELECT
-      COALESCE((SELECT sum(cost_usd) FROM ai_request_logs WHERE users_master_id=$1::bigint AND is_deleted=false AND log_date >= ${MONTH_START}),0) AS user_usd,
+      COALESCE((SELECT sum(cost_usd) FROM ai_request_logs WHERE users_master_id=$1::bigint AND kind='chat' AND is_deleted=false AND log_date >= ${MONTH_START}),0) AS user_usd,
       COALESCE((SELECT sum(l.cost_usd) FROM ai_request_logs l JOIN user_type_master t ON t.user_type_master_id=l.user_type_master_id WHERE t.type_code=$2 AND l.is_deleted=false AND l.log_date >= ${MONTH_START}),0) AS team_usd,
       COALESCE((SELECT sum(cost_usd) FROM ai_request_logs WHERE is_deleted=false AND log_date >= ${MONTH_START}),0) AS company_usd,
       (SELECT count(*) FROM chat_messages m JOIN chat_master c ON c.chat_master_id=m.chat_master_id WHERE c.users_master_id=$1::bigint AND m.role='user' AND m.is_deleted=false AND ${MSG_INSTANT} >= ${DAY_START}) AS today_msgs`,

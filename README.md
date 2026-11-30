@@ -53,6 +53,7 @@ The browser never calls this service directly. It calls `/api/...` on the fronte
 | Chats | `POST /api/chats`, `PATCH/DELETE /api/chats/{id}`, `GET /api/chats/{id}/messages`, `DELETE /api/chats/{id}/messages?from=`, `GET /api/chats/search?q=`, `PATCH /api/messages/{id}` |
 | Sending a message | `POST /api/chat` (streams NDJSON), `POST /api/chat/stop`, `GET /api/messages/{id}` |
 | Files | `GET/POST /api/files`, `DELETE /api/files/{id}` |
+| Memory | `GET/POST/DELETE /api/memory`, `PATCH/DELETE /api/memory/{id}`, `POST /api/admin/memory/run` |
 | Admin | `GET /api/admin/models`, `PATCH /api/admin/models/{code}`, `GET /api/admin/users`, `PATCH/DELETE /api/admin/users/{id}`, `PATCH /api/admin/settings`, `PATCH /api/admin/types/{type}`, `POST /api/admin/skills`, `PATCH/DELETE /api/admin/skills/{id}` |
 
 Authentication is the `nupi_session` httpOnly cookie. Errors are `{ "message": "...", "code": "..." }`.
@@ -106,6 +107,19 @@ The counters and the Stop registry live in this process's memory. That is correc
 
 Compaction is off by default. Setting a model's `compactionTrigger` (minimum 50,000 prompt tokens) with `PATCH /api/admin/models/{code}` turns it on for that model: once a chat's prompt passes the trigger, Claude summarises the older part, the summary is stored with that reply (`chat_messages.content_blocks`), and later requests start from the summary. The original messages stay in the database and on screen. The summarising pass is billed and included in that reply's usage row. It has been tested with the stand-in model only; turn it on for one model and check a long chat before enabling it everywhere.
 
+### Memory
+
+The assistant remembers a short list of lasting facts about each person (their role, projects, the people and tools they work with, how they like answers), so they do not have to repeat them in every chat. Rules are in `src/server/memory/rules.ts`.
+
+- **How facts are found.** The worker reads a chat once it has been quiet for `MEMORY_IDLE_MINUTES` (default 10). A small model (Haiku 5.5) proposes facts; the code decides. A proposal is stored only if the exact quote it cites appears in a message the person typed, its category is on the allowed list, and it is not a credential, an identity or payment number, or a private matter (health, personal finances, beliefs). Assistant replies and file contents are never evidence, so a document cannot plant a memory.
+- **Changed facts.** A correction replaces the old memory and keeps it as history (`supersedes_id`).
+- **How they are used.** When a chat starts, the person's memories (pinned first, then most recently confirmed, at most about 1,200 tokens) are saved on the chat as `memory_snapshot` and sent in the second system block on every request. The snapshot never changes during the chat, so it stays cached. New memories appear in the next chat.
+- **Limits.** 50 active memories per person, 200 characters each, at most 5 new ones per chat read. Unpinned memories nobody confirmed for 180 days expire. Deleted ones are purged after 30 days.
+- **Control.** People list, add, reword, pin and delete their own memories, switch memory off (`PATCH /api/me { memoryEnabled }`), or start a temporary chat (`POST /api/chats { temporary: true }`) that neither uses nor creates memories. Nobody else can read a person's memories through the API; `POST /api/admin/memory/run` returns counts only.
+- **Cost.** Extraction is logged in `ai_request_logs` with `kind = 'memory'` under the person's team. It counts against the team and company budgets, never against the person's own credit.
+
+The extraction prompt has been tested with the stand-in model only. Before relying on it, run it on real conversations with a Claude key and review what it stores.
+
 ### Budgets
 
 Money is checked at three levels before every reply: the person's monthly credit, the team's monthly budget and the company credit, plus a daily message cap and a limit of two replies in progress per person. The rules are in `src/server/billing/budget.ts`.
@@ -120,7 +134,7 @@ Also set a spend limit on the Anthropic workspace in the Console, a little above
 
 ## Database
 
-Everything lives in schema `nupi_ai`. `0001_base_from_cto.sql` is the CTO's base (roles, screens, users, models, quota, request logs, ledger). Later migrations only add to it: teams, skills, chats, messages, attachments, sessions, settings and the audit log (`0002`), stored content blocks and reply state (`0003`), cache prices and per-chat prompt snapshots (`0004`), file storage columns (`0005`), budget reservations and the unlimited flags (`0006`), the reply heartbeat (`0007`), the per-model compaction trigger (`0008`). The migration script refuses `DROP`, `TRUNCATE`, `DELETE FROM` and anything outside `nupi_ai`.
+Everything lives in schema `nupi_ai`. `0001_base_from_cto.sql` is the CTO's base (roles, screens, users, models, quota, request logs, ledger). Later migrations only add to it: teams, skills, chats, messages, attachments, sessions, settings and the audit log (`0002`), stored content blocks and reply state (`0003`), cache prices and per-chat prompt snapshots (`0004`), file storage columns (`0005`), budget reservations and the unlimited flags (`0006`), the reply heartbeat (`0007`), the per-model compaction trigger (`0008`), the memory table (`0009`). The migration script refuses `DROP`, `TRUNCATE`, `DELETE FROM` and anything outside `nupi_ai`.
 
 Roles: `Admin` (founders only, assigns roles), `SubAdmin` (everything an admin does except roles), `Member`. Every admin action is written to `admin_audit_log`.
 
@@ -139,5 +153,5 @@ pnpm typecheck   # tsc --noEmit
 pnpm lint
 pnpm test:api    # end-to-end: real server + real PostgreSQL + stand-in model (no Claude key needed)
 pnpm db:status   # read-only: connection, applied migrations, row counts
-pnpm test        # unit tests: prompt building, pricing, budgets, limits, file detection
+pnpm test        # unit tests: prompt building, pricing, budgets, limits, memory rules, file detection
 ```

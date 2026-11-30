@@ -51,6 +51,8 @@ export interface User {
   avatarUrl?: string;
   /** Set after the user finishes (or skips) the guided tour. */
   tourDone?: boolean;
+  /** Off = nothing is remembered between chats and no chat is read for memories. */
+  memoryEnabled?: boolean;
 }
 
 export interface Attachment {
@@ -82,8 +84,23 @@ export interface Message {
   model?: ModelId;
 }
 
+/** One lasting fact the assistant remembers about a person. */
+export interface MemoryItem {
+  id: string;
+  category: "role" | "project" | "preference" | "people" | "task" | "tool";
+  content: string;
+  pinned: boolean;
+  /** extracted = picked up from a chat; user = typed or reworded by the person. */
+  source: "extracted" | "user";
+  sourceChatId: string | null;
+  lastConfirmedOn: string;
+  createdAt: string;
+}
+
 export interface Chat {
   id: string;
+  /** A temporary chat neither uses nor creates memories. */
+  temporary?: boolean;
   userId: string;
   title: string;
   pinned: boolean;

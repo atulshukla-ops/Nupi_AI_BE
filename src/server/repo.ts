@@ -13,13 +13,13 @@ import type { Chat, Message, ModelId, Skill, TypeSettings, UsageEntry, User, Use
 export interface UserRow {
   users_master_id: string; email: string; full_name: string | null; avatar_url: string | null; job_title: string | null; phone: string | null;
   access_reason: string | null; type_code: UserType | null; approval_status: User["status"]; is_active: boolean; credits_paused: boolean;
-  personal_instructions: string; tour_done: boolean; created_on: Date; last_active_on: Date | null; is_deleted: boolean;
+  personal_instructions: string; tour_done: boolean; memory_enabled: boolean; created_on: Date; last_active_on: Date | null; is_deleted: boolean;
   quota_usd: string | null; quota_unlimited: boolean | null; roles: string[] | null;
 }
 
 const USER_SQL = `
   SELECT u.users_master_id, u.email, u.full_name, u.avatar_url, u.job_title, u.phone, u.access_reason, t.type_code,
-         u.approval_status, u.is_active, u.credits_paused, u.personal_instructions, u.tour_done, u.created_on, u.last_active_on, u.is_deleted,
+         u.approval_status, u.is_active, u.credits_paused, u.personal_instructions, u.tour_done, u.memory_enabled, u.created_on, u.last_active_on, u.is_deleted,
          (SELECT quota_usd FROM user_token_quota k WHERE k.users_master_id=u.users_master_id AND k.is_deleted=false LIMIT 1) AS quota_usd,
          (SELECT is_unlimited FROM user_token_quota k WHERE k.users_master_id=u.users_master_id AND k.is_deleted=false LIMIT 1) AS quota_unlimited,
          (SELECT array_agg(r.role_name) FROM user_role_mapping m JOIN role_master r ON r.role_master_id=m.role_master_id
@@ -49,6 +49,7 @@ export function toUser(r: UserRow): User {
     personalInstructions: r.personal_instructions ?? "",
     avatarUrl: r.avatar_url ?? undefined,
     tourDone: r.tour_done,
+    memoryEnabled: r.memory_enabled,
   };
 }
 
@@ -93,20 +94,20 @@ const toSkill = (k: { skill_master_id: string; slug: string; skill_name: string;
   ({ id: k.skill_master_id, slug: k.slug, name: k.skill_name, description: k.description ?? "", template: k.prompt_template, icon: k.icon ?? "sparkles", enabled: k.is_enabled });
 
 // ---------- chats ----------
-interface ChatRow { chat_master_id: string; users_master_id: string; title: string; model_code: string | null; is_pinned: boolean; created_on: Date; modified_on: Date | null; last_message_on: Date | null }
+interface ChatRow { chat_master_id: string; users_master_id: string; title: string; model_code: string | null; is_pinned: boolean; is_temporary: boolean; created_on: Date; modified_on: Date | null; last_message_on: Date | null }
 const toChat = (c: ChatRow): Chat => ({
-  id: c.chat_master_id, userId: c.users_master_id, title: c.title, pinned: c.is_pinned, model: (c.model_code ?? "claude-sonnet-5-5") as ModelId,
+  id: c.chat_master_id, userId: c.users_master_id, title: c.title, pinned: c.is_pinned, temporary: c.is_temporary, model: (c.model_code ?? "claude-sonnet-5-5") as ModelId,
   createdAt: c.created_on.toISOString(), updatedAt: (c.last_message_on ?? c.modified_on ?? c.created_on).toISOString(),
 });
-const CHAT_SQL = `SELECT c.chat_master_id, c.users_master_id, c.title, m.model_code, c.is_pinned, c.created_on, c.modified_on, c.last_message_on
+const CHAT_SQL = `SELECT c.chat_master_id, c.users_master_id, c.title, m.model_code, c.is_pinned, c.is_temporary, c.created_on, c.modified_on, c.last_message_on
   FROM chat_master c LEFT JOIN ai_model_master m ON m.ai_model_master_id=c.ai_model_master_id`;
 
 export const listChats = async (userId: string) => (await q<ChatRow>(`${CHAT_SQL} WHERE c.users_master_id=$1::bigint AND c.is_deleted=false ORDER BY c.is_pinned DESC, COALESCE(c.last_message_on, c.created_on) DESC`, [userId])).map(toChat);
 export const loadChat = async (id: string, userId: string) => { const r = await one<ChatRow>(`${CHAT_SQL} WHERE c.chat_master_id=$1::bigint AND c.users_master_id=$2::bigint AND c.is_deleted=false`, [id, userId]); return r ? toChat(r) : null; };
-export async function createChat(userId: string, model: string, ip: string | null, device: string | null) {
+export async function createChat(userId: string, model: string, ip: string | null, device: string | null, temporary = false) {
   const r = await one<{ chat_master_id: string }>(
-    `INSERT INTO chat_master (users_master_id, ai_model_master_id, created_by, created_on, creator_ip, creator_device) VALUES ($1::bigint,(SELECT ai_model_master_id FROM ai_model_master WHERE model_code=$2 AND is_deleted=false),$1::bigint,now(),$3,$4) RETURNING chat_master_id`,
-    [userId, model, ip, device]);
+    `INSERT INTO chat_master (users_master_id, ai_model_master_id, is_temporary, created_by, created_on, creator_ip, creator_device) VALUES ($1::bigint,(SELECT ai_model_master_id FROM ai_model_master WHERE model_code=$2 AND is_deleted=false),$5,$1::bigint,now(),$3,$4) RETURNING chat_master_id`,
+    [userId, model, ip, device, temporary]);
   return (await loadChat(r!.chat_master_id, userId))!;
 }
 
@@ -173,11 +174,17 @@ export async function deleteMessagesFrom(chatId: string, fromMessageId: string, 
  * instructions at the chat's first message and returned unchanged afterwards,
  * so the start of every request in a chat is byte-identical and stays cached.
  */
-export async function chatPromptSnapshot(chatId: string, teamPrompt: string, instructions: string) {
-  const r = await one<{ system_prompt_snapshot: string; instructions_snapshot: string }>(
-    `UPDATE chat_master SET system_prompt_snapshot=COALESCE(system_prompt_snapshot,$2), instructions_snapshot=COALESCE(instructions_snapshot,$3)
-     WHERE chat_master_id=$1::bigint RETURNING system_prompt_snapshot, instructions_snapshot`, [chatId, teamPrompt, instructions]);
-  return { teamPrompt: r?.system_prompt_snapshot ?? teamPrompt, instructions: r?.instructions_snapshot ?? instructions };
+export async function chatPromptSnapshot(chatId: string, teamPrompt: string, instructions: string, memory: () => Promise<string>) {
+  const cur = await one<{ system_prompt_snapshot: string | null; instructions_snapshot: string | null; memory_snapshot: string | null; is_temporary: boolean }>(
+    `SELECT system_prompt_snapshot, instructions_snapshot, memory_snapshot, is_temporary FROM chat_master WHERE chat_master_id=$1::bigint`, [chatId]);
+  if (cur && cur.system_prompt_snapshot !== null && cur.memory_snapshot !== null)
+    return { teamPrompt: cur.system_prompt_snapshot, instructions: cur.instructions_snapshot ?? "", memory: cur.memory_snapshot };
+  // First message of the chat (or a chat started before memory existed): take the snapshot now. A temporary chat gets no memories.
+  const mem = cur?.is_temporary ? "" : await memory();
+  const r = await one<{ system_prompt_snapshot: string; instructions_snapshot: string; memory_snapshot: string }>(
+    `UPDATE chat_master SET system_prompt_snapshot=COALESCE(system_prompt_snapshot,$2), instructions_snapshot=COALESCE(instructions_snapshot,$3), memory_snapshot=COALESCE(memory_snapshot,$4)
+     WHERE chat_master_id=$1::bigint RETURNING system_prompt_snapshot, instructions_snapshot, memory_snapshot`, [chatId, teamPrompt, instructions, mem]);
+  return { teamPrompt: r?.system_prompt_snapshot ?? teamPrompt, instructions: r?.instructions_snapshot ?? instructions, memory: r?.memory_snapshot ?? mem };
 }
 
 /** A reply already produced for this idempotency key, if the caller owns it. */

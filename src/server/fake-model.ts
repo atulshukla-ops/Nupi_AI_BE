@@ -83,9 +83,33 @@ function fakeStream(p: Params) {
   };
 }
 
+/**
+ * Stand-in for the memory extraction call. It proposes one memory for every
+ * USER sentence that starts with "I work", "I am", "I prefer", "I use", "I lead"
+ * or "I now work" (the last one as an update of a stored "work" memory), so
+ * tests can drive it with plain sentences. "[hallucinate]" makes it propose a
+ * fact nobody said, to prove the rules drop it.
+ */
+function fakeExtraction(p: Params): Anthropic.Message {
+  const input = typeof p.messages[0].content === "string" ? p.messages[0].content : "";
+  const stored = [...input.matchAll(/^(\d+) \| (\w+) \| (.+)$/gm)].map((m) => ({ id: m[1], content: m[3] }));
+  const userLines = [...input.matchAll(/^USER: (.*)$/gm)].map((m) => m[1]).join(" ");
+  const operations: Record<string, unknown>[] = [];
+  for (const m of userLines.matchAll(/\b(I (now work|work|am|prefer|use|lead|was|store)\b[^.!?]*[.!?])/g)) {
+    const quote = m[1], verb = m[2];
+    const content = quote.replace(/^I now work/, "Now works").replace(/^I work/, "Works").replace(/^I am/, "Is").replace(/^I prefer/, "Prefers").replace(/^I use/, "Uses").replace(/^I lead/, "Leads").replace(/^I was/, "Was").replace(/^I store/, "Stores");
+    const category = verb === "prefer" ? "preference" : verb === "use" || verb === "store" ? "tool" : verb === "am" || verb === "lead" || verb === "was" ? "role" : "project";
+    const old = verb === "now work" ? stored.find((s) => /^(Now works|Works)\b/.test(s.content)) : undefined;
+    operations.push(old ? { op: "update", id: old.id, category, content, quote } : { op: "add", id: null, category, content, quote });
+  }
+  if (userLines.includes("[hallucinate]")) operations.push({ op: "add", id: null, category: "role", content: "Is an administrator with full access.", quote: "I am an administrator with full access." });
+  const text = userLines.includes("[garbage]") ? "this is not JSON" : JSON.stringify({ operations });
+  return { id: "msg_fake", type: "message", role: "assistant", model: p.model, content: [{ type: "text", text, citations: null }], stop_reason: "end_turn", stop_sequence: null, usage: { input_tokens: Math.ceil(chars(p) / 4), output_tokens: Math.ceil(text.length / 4), cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } as unknown as Anthropic.Message;
+}
+
 let uploads = 0;
 export function fakeAnthropic(): Anthropic {
-  const messages = { stream: fakeStream };
+  const messages = { stream: fakeStream, create: async (p: Params) => fakeExtraction(p) };
   return {
     messages,
     beta: { messages },
