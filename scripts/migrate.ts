@@ -15,7 +15,8 @@ if (!url) { console.error("DATABASE_URL is not set"); process.exit(1); }
 const dir = join(process.cwd(), "db", "migrations");
 const client = new Client(dbConfig(url));
 
-const FORBIDDEN = /\b(DROP\s+(TABLE|SCHEMA|COLUMN|DATABASE)|TRUNCATE|DELETE\s+FROM|ALTER\s+TABLE\s+(?!nupi_ai\.))/i;
+// TRUNCATE\b: the command, not a value such as the reply status 'truncated'.
+const FORBIDDEN = /\b(DROP\s+(TABLE|SCHEMA|COLUMN|DATABASE)|TRUNCATE\b|DELETE\s+FROM|ALTER\s+TABLE\s+(?!nupi_ai\.))/i;
 
 async function main() {
   await client.connect();
