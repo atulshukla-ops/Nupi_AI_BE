@@ -15,7 +15,6 @@ import { COMPANY, USER_TYPES } from "@/lib/user-types";
 import { useStore } from "@/lib/store";
 import { useChatMessages, useDailyCount, useSkillsFor, useUsage, useUserSpend } from "@/hooks/use-selectors";
 import { startStream, stopStream, useStream } from "@/lib/chat/stream";
-import { allAvailable } from "@/lib/chat/files";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { greetingFor, timeGreeting } from "@/lib/greetings";
 import { useChatShell } from "./chat-shell-context";
@@ -89,10 +88,6 @@ export function ChatView({ chatId }: { chatId: string | null }) {
 
   async function send(text: string, files: Attachment[], skill?: Skill) {
     if (outOfCredit) { router.push("/paused"); return; }
-    if (files.length && !(await allAvailable(files.map((f) => f.id)))) {
-      toast.error("One of the attached files is no longer available. Remove it and attach it again.");
-      return;
-    }
     if (blocked) { toast.error(blocked); return; }
     if (overDaily) { toast.error(`You've reached today's limit of ${COMPANY.dailyMessageCap} messages. It resets at midnight.`); return; }
 

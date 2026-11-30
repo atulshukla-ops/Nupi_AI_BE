@@ -9,36 +9,11 @@
 import { create } from "zustand";
 import type { Attachment, ModelId, UserType } from "../types";
 import { useStore } from "../store";
-import { docxToText, getFile, IMAGE_TYPES, isDocx, isTextLike, toBase64 } from "./files";
 
 interface StreamState { activeMessageId: string | null; activeChatId: string | null }
 export const useStream = create<StreamState>(() => ({ activeMessageId: null, activeChatId: null }));
 
 let controller: AbortController | null = null;
-
-type Block =
-  | { type: "text"; text: string }
-  | { type: "image"; source: { type: "base64"; media_type: string; data: string } }
-  | { type: "document"; source: { type: "base64"; media_type: "application/pdf"; data: string }; title?: string };
-
-/** Attachment bytes live in the browser for now; turn them into blocks the model can read. */
-async function attachmentBlocks(attachments: Attachment[] | undefined): Promise<Block[]> {
-  const blocks: Block[] = [];
-  const missing: string[] = [];
-  for (const a of attachments ?? []) {
-    const file = await getFile(a.id);
-    if (!file) { missing.push(a.name); continue; }
-    if (IMAGE_TYPES.has(file.type)) blocks.push({ type: "image", source: { type: "base64", media_type: file.type, data: await toBase64(file) } });
-    else if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) blocks.push({ type: "document", source: { type: "base64", media_type: "application/pdf", data: await toBase64(file) }, title: file.name });
-    else if (isDocx(file.type, file.name)) {
-      try { blocks.push({ type: "text", text: `<attachment name="${file.name}" format="docx-as-text">\n${await docxToText(file)}\n</attachment>` }); }
-      catch { missing.push(`${a.name} (could not read Word file)`); }
-    } else if (isTextLike(file.type, file.name)) blocks.push({ type: "text", text: `<attachment name="${file.name}">\n${await file.text()}\n</attachment>` });
-    else missing.push(`${a.name} (unsupported type)`);
-  }
-  if (missing.length) blocks.push({ type: "text", text: `SYSTEM NOTE: the following attachment(s) could NOT be delivered to you: ${missing.join(", ")}. You have not seen their contents. Say so plainly and ask the user to re-attach. Do not describe, summarise or guess what they contain.` });
-  return blocks;
-}
 
 interface StartArgs {
   chatId: string; userId: string; type: UserType; model: ModelId;
@@ -75,16 +50,13 @@ async function run(a: StartArgs, signal: AbortSignal) {
   const st = () => useStore.getState();
 
   try {
-    const attachments = await attachmentBlocks(a.attachments);
-    if (signal.aborted) return;
     const res = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
         chatId: a.chatId,
         requestId: crypto.randomUUID(), // one id per send: a repeat of this exact request cannot produce a second reply or charge
         model: a.model,
         content: a.regenerate ? "" : a.content,
         skillId: !a.regenerate && isServerId(a.skillId) ? a.skillId : undefined,
-        attachments: a.regenerate ? [] : (a.attachments ?? []).map((f) => ({ name: f.name, size: f.size, mime: f.mime })),
-        attachmentBlocks: attachments,
+        fileIds: a.regenerate ? [] : (a.attachments ?? []).map((f) => f.id).filter(isServerId),
         replaceFrom: isServerId(a.replaceFrom) ? a.replaceFrom : undefined,
         regenerate: !!a.regenerate,
       }), signal });

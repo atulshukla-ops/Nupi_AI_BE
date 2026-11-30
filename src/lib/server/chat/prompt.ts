@@ -4,14 +4,21 @@
  *
  * The server, never the browser, decides what the model sees:
  *   - the skill template comes from the database and is applied here
- *   - the blocks sent for a turn are stored and replayed unchanged on later turns
+ *   - the blocks built for a turn are stored and replayed unchanged on later turns
+ *   - a file is stored as a small reference and turned into model input on
+ *     every request, so it stays in the conversation and a deleted file
+ *     really disappears from it
  */
 import type Anthropic from "@anthropic-ai/sdk";
 
 export type Block = Anthropic.ContentBlockParam;
 export type TextBlock = Anthropic.TextBlockParam;
+/** Our own stored form of an attached file: the id of its chat_attachments row. */
+export interface FileRef { type: "file_ref"; id: string }
+export type StoredBlock = Block | FileRef;
 
 export const PLACEHOLDER = "{pasted text}";
+export const FILE_REMOVED_NOTE = "[A file was attached to this message and has since been deleted by the user. Its contents are not available.]";
 
 /** Wraps the user's text in a skill template. A template without the placeholder gets the text appended. */
 export function applySkillTemplate(template: string | null | undefined, text: string): string {
@@ -21,59 +28,47 @@ export function applySkillTemplate(template: string | null | undefined, text: st
   return text ? `${template}\n\n${text}` : template;
 }
 
-/** The blocks sent to the model for a new user turn: attachments first, then the prompt text. */
-export function buildUserBlocks(a: { text: string; template?: string | null; attachmentBlocks?: Block[] }): Block[] {
+/** The stored blocks of a new user turn: file references first, then the prompt text. */
+export function buildUserBlocks(a: { text: string; template?: string | null; fileIds?: string[] }): StoredBlock[] {
   const prompt = applySkillTemplate(a.template, a.text).trim();
-  return [...(a.attachmentBlocks ?? []), { type: "text", text: prompt || "(see attachment)" }];
-}
-
-const MAX_RETAINED_TEXT = 200_000;
-
-/**
- * What is kept in the database for replay on later turns.
- * Text blocks are kept. File bytes (images, PDFs) are not stored until object
- * storage exists (Phase 3), so each is replaced by a short note that tells the
- * model the file is no longer attached instead of silently dropping it.
- */
-export function retainableBlocks(blocks: Block[]): Block[] {
-  let budget = MAX_RETAINED_TEXT;
-  return blocks.map((b): Block => {
-    if (b.type === "text") {
-      if (b.text.length <= budget) { budget -= b.text.length; return { type: "text", text: b.text }; }
-      const kept = b.text.slice(0, budget); budget = 0;
-      return { type: "text", text: `${kept}\n[attachment text shortened in the saved conversation]` };
-    }
-    const title = b.type === "document" && typeof b.title === "string" ? b.title : b.type === "image" ? "image" : "file";
-    return { type: "text", text: `[An attached ${b.type === "image" ? "image" : "file"} (${title}) was part of this message. Its contents are no longer attached; ask the user to attach it again if you need it.]` };
-  });
+  return [...(a.fileIds ?? []).map((id): FileRef => ({ type: "file_ref", id })), { type: "text", text: prompt || "(see attachment)" }];
 }
 
 export interface HistoryRow {
   id: string;
   role: "user" | "assistant";
   content: string;
-  contentBlocks: Block[] | null;
+  contentBlocks: StoredBlock[] | null;
   status: string;
   skillId?: string | null;
+}
+
+/** Every file referenced anywhere in the conversation. */
+export function fileRefIds(rows: HistoryRow[]): string[] {
+  const ids = new Set<string>();
+  for (const r of rows) for (const b of r.contentBlocks ?? []) if (b.type === "file_ref") ids.add(b.id);
+  return [...ids];
 }
 
 /** Statuses whose text is a real (possibly partial) reply and may be shown to the model again. */
 const REPLAYABLE = new Set(["complete", "stopped", "truncated"]);
 
 /**
- * Stored rows -> the `messages` array. `current` (if given) is the row answered
- * now; its blocks are replaced by `currentBlocks`, which may carry file bytes
- * that are not stored.
+ * Stored rows -> the `messages` array. `files` maps a file reference to its
+ * model input; a reference with no entry (the file was deleted) becomes a note.
+ * The same rows and files always produce the same output, which is what keeps
+ * the start of the request cached from one turn to the next.
  */
-export function toMessages(rows: HistoryRow[], current?: { id: string; blocks: Block[] }): Anthropic.MessageParam[] {
+export function toMessages(rows: HistoryRow[], files: ReadonlyMap<string, Block> = new Map()): Anthropic.MessageParam[] {
   const out: Anthropic.MessageParam[] = [];
   for (const r of rows) {
     let blocks: Block[];
-    if (current && r.id === current.id) blocks = current.blocks;
-    else if (r.role === "assistant") {
+    if (r.role === "assistant") {
       if (!REPLAYABLE.has(r.status) || !r.content.trim()) continue;
       blocks = [{ type: "text", text: r.content }];
-    } else blocks = r.contentBlocks?.length ? r.contentBlocks : [{ type: "text", text: r.content || "(empty)" }];
+    } else if (r.contentBlocks?.length) {
+      blocks = r.contentBlocks.map((b): Block => (b.type === "file_ref" ? files.get(b.id) ?? { type: "text", text: FILE_REMOVED_NOTE } : b));
+    } else blocks = [{ type: "text", text: r.content || "(empty)" }];
 
     // Two turns in a row from the same side (a failed reply in between) become one turn.
     const prev = out[out.length - 1];

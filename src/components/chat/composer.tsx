@@ -6,13 +6,12 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowUp, CornerDownLeft, FileText, Image as ImageIcon, LayoutGrid, Paperclip, Slash, Sparkles, Square, X } from "lucide-react";
+import { ArrowUp, CornerDownLeft, FileText, FolderOpen, Image as ImageIcon, LayoutGrid, Loader2, Paperclip, Slash, Sparkles, Square, Trash2, X } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import type { Attachment, Skill } from "@/lib/types";
-import { registerFile } from "@/lib/chat/files";
-import { uid } from "@/lib/store";
+import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { SkillIcon } from "./skill-icon";
@@ -42,6 +41,11 @@ interface Props {
 export function Composer({ skills, busy, disabled, disabledReason, fileUploadAllowed, initialText, initialSkill, editing, onCancelEdit, onSend, onStop, mascotName }: Props) {
   const [text, setText] = useState(initialText ?? "");
   const [files, setFiles] = useState<Attachment[]>([]);
+  /** Files being uploaded right now; sending waits for them. */
+  const [uploading, setUploading] = useState(0);
+  /** "My files": everything this person has uploaded before. null = not loaded yet. */
+  const [libOpen, setLibOpen] = useState(false);
+  const [library, setLibrary] = useState<Attachment[] | null>(null);
   const [activeSkill, setActiveSkill] = useState<Skill | null>(initialSkill ?? null);
   const [allOpen, setAllOpen] = useState(false);
   const [hiRaw, setHi] = useState<{ q: string | null; i: number }>({ q: null, i: 0 });
@@ -68,7 +72,7 @@ export function Composer({ skills, busy, disabled, disabledReason, fileUploadAll
     el.style.height = Math.min(el.scrollHeight, 220) + "px";
   }, [text]);
 
-  const canSend = !disabled && !busy && (text.trim().length > 0 || files.length > 0) && slash === null;
+  const canSend = !disabled && !busy && uploading === 0 && (text.trim().length > 0 || files.length > 0) && slash === null;
 
   function arm(s: Skill) {
     setActiveSkill(s);
@@ -82,16 +86,39 @@ export function Composer({ skills, busy, disabled, disabledReason, fileUploadAll
     setText(""); setFiles([]); setActiveSkill(null);
   }
 
-  function pickFiles(list: FileList | null) {
+  /** Uploads each picked file to the server straight away; the message later carries only the file ids. */
+  async function pickFiles(list: FileList | null) {
     if (!list) return;
-    const next: Attachment[] = [];
     for (const f of Array.from(list)) {
       if (f.size > MAX_BYTES) { toast.error(`${f.name} is larger than 20 MB`); continue; }
-      const id = uid();
-      registerFile(id, f);
-      next.push({ id, name: f.name, size: f.size, mime: f.type || "application/octet-stream", url: f.type.startsWith("image/") ? URL.createObjectURL(f) : undefined });
+      setUploading((n) => n + 1);
+      try {
+        const body = new FormData();
+        body.append("file", f);
+        const { file } = await api<{ file: Attachment }>("/api/files", { method: "POST", body });
+        setFiles((p) => (p.some((x) => x.id === file.id) ? p : [...p, { ...file, url: f.type.startsWith("image/") ? URL.createObjectURL(f) : undefined }]));
+        setLibrary(null);
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : `Could not upload ${f.name}`);
+      } finally {
+        setUploading((n) => n - 1);
+      }
     }
-    setFiles((p) => [...p, ...next]);
+  }
+
+  async function openLibrary() {
+    setLibOpen(true);
+    try { setLibrary((await api<{ files: Attachment[] }>("/api/files")).files); }
+    catch (e) { toast.error(e instanceof Error ? e.message : "Could not load your files"); setLibrary([]); }
+  }
+
+  async function deleteFromLibrary(f: Attachment) {
+    if (!window.confirm(`Delete ${f.name}? It is removed from every chat that used it and cannot be brought back.`)) return;
+    try {
+      await api(`/api/files/${f.id}`, { method: "DELETE" });
+      setLibrary((p) => p?.filter((x) => x.id !== f.id) ?? null);
+      setFiles((p) => p.filter((x) => x.id !== f.id));
+    } catch (e) { toast.error(e instanceof Error ? e.message : "Could not delete the file"); }
   }
 
   return (
@@ -134,6 +161,29 @@ export function Composer({ skills, busy, disabled, disabledReason, fileUploadAll
           </div>
         )}
 
+        <Dialog open={libOpen} onOpenChange={setLibOpen}>
+          <DialogContent className="flex max-h-[85dvh] flex-col p-0 sm:max-w-xl">
+            <DialogHeader className="px-6 pt-6"><DialogTitle>My files</DialogTitle><DialogDescription>Files you have uploaded. Pick one to attach it to this message, in any chat. Only you can see them.</DialogDescription></DialogHeader>
+            <div className="scroll-thin flex-1 space-y-1.5 overflow-y-auto p-6 pt-2">
+              {library === null ? (
+                <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status"><Loader2 className="size-4 animate-spin" /> Loading your files…</p>
+              ) : library.length === 0 ? (
+                <p className="text-sm text-muted-foreground">You have not uploaded any files yet. Use the paperclip to add one.</p>
+              ) : library.map((f) => {
+                const added = files.some((x) => x.id === f.id);
+                return (
+                  <div key={f.id} className="surface flex items-center gap-2 rounded-2xl p-2">
+                    <button type="button" disabled={added} onClick={() => { setFiles((p) => [...p, f]); setLibOpen(false); taRef.current?.focus(); }} className="flex min-w-0 flex-1 items-center gap-3 rounded-xl p-1 text-left disabled:opacity-60">
+                      <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-type-soft">{f.mime.startsWith("image/") ? <ImageIcon className="size-4 text-type" /> : <FileText className="size-4 text-type" />}</span>
+                      <span className="min-w-0"><span className="block truncate text-sm font-medium">{f.name}</span><span className="block text-xs text-muted-foreground">{(f.size / 1024 / 1024).toFixed(1)} MB{added ? " · attached" : ""}</span></span>
+                    </button>
+                    <Button variant="ghost" size="icon-sm" className="rounded-full" onClick={() => deleteFromLibrary(f)} aria-label={`Delete ${f.name}`}><Trash2 /></Button>
+                  </div>
+                );
+              })}
+            </div>
+          </DialogContent>
+        </Dialog>
         <Dialog open={allOpen} onOpenChange={setAllOpen}>
           <DialogContent className="flex max-h-[85dvh] flex-col p-0 sm:max-w-3xl">
             <DialogHeader className="px-6 pt-6"><DialogTitle>{mascotName}&apos;s skills</DialogTitle><DialogDescription>Pick one to arm it, then paste the text it should work on. Each is also a slash command.</DialogDescription></DialogHeader>
@@ -207,7 +257,7 @@ export function Composer({ skills, busy, disabled, disabledReason, fileUploadAll
               </motion.div>
             )}
           </AnimatePresence>
-          {files.length > 0 && (
+          {(files.length > 0 || uploading > 0) && (
             <div className="flex flex-wrap gap-1.5 px-1 pb-1">
               {files.map((f) => (
                 <span key={f.id} className="inline-flex items-center gap-1.5 rounded-xl bg-muted px-2 py-1 text-xs">
@@ -217,6 +267,11 @@ export function Composer({ skills, busy, disabled, disabledReason, fileUploadAll
                   <button onClick={() => setFiles((p) => p.filter((x) => x.id !== f.id))} className="rounded p-0.5 hover:bg-background" aria-label={`Remove ${f.name}`}><X className="size-3" /></button>
                 </span>
               ))}
+              {uploading > 0 && (
+                <span className="inline-flex items-center gap-1.5 rounded-xl bg-muted px-2 py-1 text-xs text-muted-foreground" role="status">
+                  <Loader2 className="size-3.5 animate-spin" /> Uploading{uploading > 1 ? ` ${uploading} files` : ""}…
+                </span>
+              )}
             </div>
           )}
           <textarea
@@ -247,6 +302,14 @@ export function Composer({ skills, busy, disabled, disabledReason, fileUploadAll
                     <Button variant="ghost" size="icon-sm" className="rounded-full" onClick={() => fileRef.current?.click()} disabled={disabled} aria-label="Attach file"><Paperclip /></Button>
                   </TooltipTrigger>
                   <TooltipContent>PDF, Word, text or image · up to 20 MB</TooltipContent>
+                </Tooltip>
+              )}
+              {fileUploadAllowed && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button variant="ghost" size="icon-sm" className="rounded-full" onClick={openLibrary} disabled={disabled} aria-label="My files"><FolderOpen /></Button>
+                  </TooltipTrigger>
+                  <TooltipContent>My files: attach something you uploaded before</TooltipContent>
                 </Tooltip>
               )}
               <Tooltip>

@@ -20,6 +20,9 @@
 # production
 /build
 
+# uploaded files when no S3 bucket is configured (local development only)
+/.data/
+
 # misc
 .DS_Store
 *.pem

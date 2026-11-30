@@ -104,9 +104,21 @@ pnpm dev
 
 The browser makes one call, `POST /api/chat`, with the user's own text, an optional `skillId`, and a `requestId` it generates per send. The server saves the turn, applies the skill template from the database, builds the prompt, and streams the reply. The blocks sent to the model are stored in `chat_messages.content_blocks` and replayed unchanged on later turns. Sending the same `requestId` twice returns the first reply instead of generating and charging again. Edit and Regenerate use the same call (`replaceFrom`, `regenerate`).
 
-File bytes still stay in the browser: they are sent for the current turn only, and later turns carry a note that the file is no longer attached. Server-side file storage replaces this.
-
 Request bodies are validated with Zod (`src/lib/server/schemas.ts`); multi-step writes run in one transaction (`withTransaction` in `src/lib/server/db.ts`).
+
+### Files
+
+A file is uploaded when it is attached (`POST /api/files`), checked by its bytes (PDF, Word `.docx`, PNG/JPEG/GIF/WebP, or a text file; up to 30 MB), and stored once per person. The message then carries only the file's id. Rows live in `chat_attachments`; the stored object is the source of truth and the Anthropic Files API id is a cache that is rebuilt when missing.
+
+A message stores a reference to each file, and the server turns it into model input on every request, so a document stays in the conversation on later turns, after a reload and on another device. **My files** in the composer attaches an earlier upload to any chat. Deleting a file removes it from storage, from Anthropic and from every chat that used it; those messages tell the model the file was deleted.
+
+| Variable | Purpose |
+| --- | --- |
+| `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | Any S3-compatible storage. Required in production. |
+| `S3_ENDPOINT`, `S3_FORCE_PATH_STYLE=1` | Only for non-AWS services such as Cloudflare R2 or MinIO. |
+| `FILE_STORAGE_DIR` | Local development only: without `S3_BUCKET`, files go to this folder (default `.data/files`). Refused in production. |
+
+The reverse proxy in front of the app must allow request bodies of at least 32 MB on `/api/files`.
 
 ### Prompt caching and cost
 
@@ -124,7 +136,7 @@ pnpm lint
 pnpm test        # unit tests for the prompt-building rules (node:test through tsx)
 ```
 
-Run `pnpm db:migrate` after pulling: migrations `0003` and `0004` add the columns the chat route needs. Then run `pnpm db:seed` once so a fresh database gets the cache prices.
+Run `pnpm db:migrate` after pulling: migrations `0003` to `0005` add the columns the chat route and file storage need. Then run `pnpm db:seed` once so a fresh database gets the cache prices.
 
 ### Schema
 

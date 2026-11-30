@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applySkillTemplate, buildUserBlocks, replyStatus, retainableBlocks, toMessages, type Block, type HistoryRow } from "./prompt";
+import { applySkillTemplate, buildUserBlocks, fileRefIds, FILE_REMOVED_NOTE, replyStatus, toMessages, type Block, type HistoryRow, type StoredBlock } from "./prompt";
 
 const text = (t: string): Block => ({ type: "text", text: t });
-const pdf = (title: string): Block => ({ type: "document", title, source: { type: "base64", media_type: "application/pdf", data: "JVBERi0=" } });
+const ref = (id: string): StoredBlock => ({ type: "file_ref", id });
+const pdf = (fileId: string, title: string): Block => ({ type: "document", title, source: { type: "file", file_id: fileId } });
 const row = (id: string, role: "user" | "assistant", content: string, extra: Partial<HistoryRow> = {}): HistoryRow => ({ id, role, content, contentBlocks: null, status: "complete", ...extra });
 
 test("skill template wraps the user's text", () => {
@@ -22,52 +23,53 @@ test("a template without the placeholder keeps the user's text", () => {
   assert.equal(applySkillTemplate("Write a LinkedIn post.", "about our launch"), "Write a LinkedIn post.\n\nabout our launch");
 });
 
-test("user blocks put files first and the prompt last", () => {
-  const blocks = buildUserBlocks({ text: "what does it say?", attachmentBlocks: [pdf("a.pdf")] });
-  assert.equal(blocks.length, 2);
-  assert.equal(blocks[0].type, "document");
-  assert.deepEqual(blocks[1], text("what does it say?"));
+test("user blocks put file references first and the prompt last", () => {
+  assert.deepEqual(buildUserBlocks({ text: "what does it say?", fileIds: ["1001", "1002"] }), [ref("1001"), ref("1002"), text("what does it say?")]);
 });
 
 test("an empty prompt with a file still sends a text block", () => {
-  assert.deepEqual(buildUserBlocks({ text: "  ", attachmentBlocks: [pdf("a.pdf")] }).at(-1), text("(see attachment)"));
+  assert.deepEqual(buildUserBlocks({ text: "  ", fileIds: ["1001"] }).at(-1), text("(see attachment)"));
 });
 
-test("stored blocks keep text and replace file bytes with a note", () => {
-  const stored = retainableBlocks([text("<attachment>notes</attachment>"), pdf("contract.pdf"), text("summarise")]);
-  assert.deepEqual(stored[0], text("<attachment>notes</attachment>"));
-  assert.equal(stored[1].type, "text");
-  assert.match((stored[1] as { text: string }).text, /contract\.pdf/);
-  assert.ok(!JSON.stringify(stored).includes("JVBERi0="), "no file bytes are stored");
-  assert.deepEqual(stored[2], text("summarise"));
+test("stored blocks hold a reference, never file content", () => {
+  const stored = JSON.stringify(buildUserBlocks({ text: "summarise", fileIds: ["1001"] }));
+  assert.equal(stored, '[{"type":"file_ref","id":"1001"},{"type":"text","text":"summarise"}]');
 });
 
 test("history replays the stored blocks, not the raw text", () => {
   const rows = [
     row("1", "user", "CLAUSE 1", { contentBlocks: [text("Review this contract:\nCLAUSE 1")] }),
     row("2", "assistant", "It is risky."),
-    row("3", "user", "why?"),
+    row("3", "user", "why?", { contentBlocks: [text("why?")] }),
   ];
-  const m = toMessages(rows, { id: "3", blocks: [text("why?")] });
-  assert.deepEqual(m, [
+  assert.deepEqual(toMessages(rows), [
     { role: "user", content: [text("Review this contract:\nCLAUSE 1")] },
     { role: "assistant", content: [text("It is risky.")] },
     { role: "user", content: [text("why?")] },
   ]);
 });
 
-test("the same history is produced on every later turn (stable prefix)", () => {
-  const first = [row("1", "user", "hi", { contentBlocks: [text("T: hi")] })];
-  const later = [...first, row("2", "assistant", "hello"), row("3", "user", "more")];
-  const a = toMessages(first, { id: "1", blocks: [text("T: hi")] });
-  const b = toMessages(later, { id: "3", blocks: [text("more")] });
-  assert.deepEqual(b[0], a[0]);
+test("a file stays in the conversation on every later turn", () => {
+  const files = new Map([["1001", pdf("file_abc", "contract.pdf")]]);
+  const turn1 = [row("1", "user", "read it", { contentBlocks: [ref("1001"), text("read it")] })];
+  const turn5 = [...turn1, row("2", "assistant", "done"), row("3", "user", "and clause 4?", { contentBlocks: [text("and clause 4?")] })];
+  const first = toMessages(turn1, files), later = toMessages(turn5, files);
+  assert.deepEqual((first[0].content as Block[])[0], pdf("file_abc", "contract.pdf"));
+  assert.deepEqual(later[0], first[0], "the first turn is byte-identical later (stable cached prefix)");
 });
 
-test("the current turn uses live blocks, which may carry file bytes", () => {
-  const rows = [row("1", "user", "read it", { contentBlocks: retainableBlocks([pdf("a.pdf"), text("read it")]) })];
-  const m = toMessages(rows, { id: "1", blocks: [pdf("a.pdf"), text("read it")] });
-  assert.equal((m[0].content as Block[])[0].type, "document");
+test("a deleted file becomes a note instead of breaking the chat", () => {
+  const rows = [row("1", "user", "read it", { contentBlocks: [ref("1001"), text("read it")] })];
+  assert.deepEqual(toMessages(rows, new Map())[0].content, [text(FILE_REMOVED_NOTE), text("read it")]);
+});
+
+test("all file references in a conversation are collected once", () => {
+  const rows = [
+    row("1", "user", "a", { contentBlocks: [ref("1001"), ref("1002"), text("a")] }),
+    row("2", "assistant", "ok"),
+    row("3", "user", "b", { contentBlocks: [ref("1001"), text("b")] }),
+  ];
+  assert.deepEqual(fileRefIds(rows), ["1001", "1002"]);
 });
 
 test("failed, empty and in-progress replies are not shown to the model", () => {

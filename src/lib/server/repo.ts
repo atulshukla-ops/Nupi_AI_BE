@@ -5,7 +5,7 @@ import "server-only";
  * and travel as strings.
  */
 import { q, one, withTransaction } from "./db";
-import type { Block, HistoryRow } from "./chat/prompt";
+import type { HistoryRow, StoredBlock } from "./chat/prompt";
 import type { Chat, Message, ModelId, Skill, TypeSettings, UsageEntry, User, UserType } from "@/lib/types";
 
 export interface UserRow {
@@ -123,9 +123,8 @@ export const loadMessage = async (id: string) => { const r = await one<MsgRow>(`
 
 export interface NewMessage {
   chatId: string; userId: string; role: "user" | "assistant"; content: string; model?: string | null; skillId?: string | null;
-  attachments?: { name: string; size: number; mime: string }[];
-  /** Exactly what was sent to the model for this turn (user rows). */
-  contentBlocks?: Block[] | null;
+  /** The stored blocks of this turn (user rows). */
+  contentBlocks?: StoredBlock[] | null;
   status?: "streaming" | "complete";
   /** Idempotency key of the send; set on the assistant row. */
   requestId?: string | null;
@@ -137,9 +136,6 @@ export async function insertMessage(a: NewMessage) {
        VALUES ($1::bigint,$2,$3,(SELECT ai_model_master_id FROM ai_model_master WHERE model_code=$4 AND is_deleted=false),$5::bigint,$6::jsonb,$7,$8::uuid,$9::bigint,now()) RETURNING chat_messages_id`,
       [a.chatId, a.role, a.content, a.model ?? null, a.skillId ?? null, a.contentBlocks ? JSON.stringify(a.contentBlocks) : null, a.status ?? "complete", a.requestId ?? null, a.userId]);
     const id = r!.chat_messages_id;
-    for (const f of a.attachments ?? []) {
-      await q(`INSERT INTO chat_attachments (chat_messages_id, file_name, mime_type, size_bytes, created_by, created_on) VALUES ($1::bigint,$2,$3,$4,$5::bigint,now())`, [id, f.name.slice(0, 300), f.mime.slice(0, 150), f.size, a.userId]);
-    }
     await q(`UPDATE chat_master SET last_message_on=now(), modified_on=now(), modified_by=$2::bigint WHERE chat_master_id=$1::bigint`, [a.chatId, a.userId]);
     return (await loadMessage(id))!;
   });
@@ -147,7 +143,7 @@ export async function insertMessage(a: NewMessage) {
 
 /** The conversation as the model should see it: stored blocks for user turns, text for replies. */
 export async function listHistory(chatId: string): Promise<HistoryRow[]> {
-  const rows = await q<{ chat_messages_id: string; role: "user" | "assistant"; content: string; content_blocks: Block[] | null; status: string; skill_master_id: string | null }>(
+  const rows = await q<{ chat_messages_id: string; role: "user" | "assistant"; content: string; content_blocks: StoredBlock[] | null; status: string; skill_master_id: string | null }>(
     `SELECT chat_messages_id, role, content, content_blocks, status, skill_master_id FROM chat_messages WHERE chat_master_id=$1::bigint AND is_deleted=false ORDER BY created_on, chat_messages_id`, [chatId]);
   return rows.map((r) => ({ id: r.chat_messages_id, role: r.role, content: r.content, contentBlocks: r.content_blocks, status: r.status, skillId: r.skill_master_id }));
 }

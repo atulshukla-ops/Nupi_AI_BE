@@ -7,12 +7,12 @@
  *   template, and the conversation history.
  *
  * Body (see `chatSend` in lib/server/schemas.ts):
- *   { chatId, requestId, model, content, skillId?, attachments?, attachmentBlocks?, replaceFrom?, regenerate? }
+ *   { chatId, requestId, model, content, skillId?, fileIds?, replaceFrom?, regenerate? }
  *   content          = the user's own text; the skill template is applied here, never in the browser
  *   requestId        = idempotency key; the same id sent twice yields one reply and one charge
  *   replaceFrom      = edit: soft-delete that message and everything after it, then send
  *   regenerate       = answer the last user message again
- *   attachmentBlocks = file content for this turn (bytes stay in the browser until Phase 3)
+ *   fileIds          = files already uploaded through POST /api/files; the server reads them from its own storage
  *
  * Streams NDJSON: {t:"start",messageId,userMessageId} · {t:"text",text} · {t:"done",usage,status,stopReason} · {t:"error",message,code}
  */
@@ -23,7 +23,8 @@ import { q, one, withTransaction } from "@/lib/server/db";
 import { chatPromptSnapshot, companySettings, deleteMessagesFrom, findReplyByRequestId, finishReply, insertMessage, listHistory, loadChat, loadSkillFor, spendSnapshot } from "@/lib/server/repo";
 import { costUsd as costOf, estimatedUsage, pricesFromRow, promptTokens, usageFromApi, type TokenUsage } from "@/lib/server/billing/pricing";
 import { chatSend, parseBody } from "@/lib/server/schemas";
-import { buildUserBlocks, replyStatus, retainableBlocks, toMessages, type Block } from "@/lib/server/chat/prompt";
+import { buildUserBlocks, fileRefIds, replyStatus, toMessages } from "@/lib/server/chat/prompt";
+import { attachFiles, resolveFileBlocks } from "@/lib/server/files/service";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -73,27 +74,22 @@ export async function POST(req: Request) {
     if (snap.todayMessages + (body.regenerate ? 0 : 1) > company.dailyMessageCap) throw new HttpError(429, `You've reached today's limit of ${company.dailyMessageCap} messages. It resets at midnight.`, "daily-cap");
 
     // ---- the user's turn, built and stored on the server ----
-    const fileBlocks = body.attachmentBlocks as Block[];
-    let turn: { userMessageId: string; blocks: Block[]; assistantId: string };
+    let turn: { userMessageId: string; assistantId: string };
     try {
       turn = await withTransaction(async () => {
-        let userMessageId: string, blocks: Block[];
+        let userMessageId: string;
         if (body.regenerate) {
           const last = (await listHistory(chat.id)).findLast((m) => m.role === "user");
           if (!last) throw new HttpError(400, "Nothing to reply to");
           await deleteMessagesFrom(chat.id, last.id, me.id, false);
-          let stored = last.contentBlocks;
-          if (!stored?.length) {
+          if (!last.contentBlocks?.length) {
             // A message saved before blocks were stored: rebuild it once from its text and skill.
             const skill = last.skillId ? await loadSkillFor(last.skillId, me.type) : null;
-            stored = buildUserBlocks({ text: last.content, template: skill?.prompt_template });
-            await q(`UPDATE chat_messages SET content_blocks=$2::jsonb WHERE chat_messages_id=$1::bigint`, [last.id, JSON.stringify(stored)]);
+            await q(`UPDATE chat_messages SET content_blocks=$2::jsonb WHERE chat_messages_id=$1::bigint`, [last.id, JSON.stringify(buildUserBlocks({ text: last.content, template: skill?.prompt_template }))]);
           }
-          // The prompt text is always the last stored block; fresh file content replaces the stored stand-ins.
-          blocks = fileBlocks.length ? [...fileBlocks, stored[stored.length - 1]] : stored;
           userMessageId = last.id;
         } else {
-          if (!body.content.trim() && !fileBlocks.length) throw new HttpError(400, "Nothing to send");
+          if (!body.content.trim() && !body.fileIds.length) throw new HttpError(400, "Nothing to send");
           if (body.replaceFrom) {
             const own = await one(`SELECT 1 FROM chat_messages WHERE chat_messages_id=$1::bigint AND chat_master_id=$2::bigint`, [body.replaceFrom, chat.id]);
             if (!own) throw new HttpError(404, "Message not found");
@@ -105,12 +101,14 @@ export async function POST(req: Request) {
             if (!skill) throw new HttpError(400, "That skill is not available for your team");
             template = skill.prompt_template;
           }
-          blocks = buildUserBlocks({ text: body.content, template, attachmentBlocks: fileBlocks });
-          const saved = await insertMessage({ chatId: chat.id, userId: me.id, role: "user", content: body.content, skillId: body.skillId ?? null, attachments: body.attachments, contentBlocks: retainableBlocks(blocks) });
+          const saved = await insertMessage({ chatId: chat.id, userId: me.id, role: "user", content: body.content, skillId: body.skillId ?? null });
           userMessageId = saved.id;
+          // Files are stored as references to the person's own uploads; their content is read from our storage on every request.
+          const attached = await attachFiles(me.id, saved.id, body.fileIds);
+          await q(`UPDATE chat_messages SET content_blocks=$2::jsonb WHERE chat_messages_id=$1::bigint`, [saved.id, JSON.stringify(buildUserBlocks({ text: body.content, template, fileIds: attached }))]);
         }
         const assistant = await insertMessage({ chatId: chat.id, userId: me.id, role: "assistant", content: "", model: model.model_code, status: "streaming", requestId: body.requestId });
-        return { userMessageId, blocks, assistantId: assistant.id };
+        return { userMessageId, assistantId: assistant.id };
       });
     } catch (e) {
       // Two identical sends raced; the unique request id let only one through.
@@ -118,8 +116,7 @@ export async function POST(req: Request) {
       throw e;
     }
 
-    // ---- conversation from the database, exactly as stored ----
-    const messages = toMessages(await listHistory(chat.id), { id: turn.userMessageId, blocks: turn.blocks });
+    let messages: Anthropic.MessageParam[] = [];
     // ---- the cached prefix: most stable first ----
     // 1. The team prompt as it was when this chat started: the same bytes for every chat of the team
     //    started on that prompt, so one cache entry serves them all. Kept for an hour.
@@ -144,6 +141,9 @@ export async function POST(req: Request) {
         send({ t: "start", messageId: turn.assistantId, userMessageId: turn.userMessageId });
         try {
           const client = anthropic();
+          // The conversation from the database, exactly as stored, with each file turned into model input.
+          const rows = await listHistory(chat.id);
+          messages = toMessages(rows, await resolveFileBlocks(me.id, fileRefIds(rows)));
           const common = { model: model.model_code, max_tokens: 16000, system: system.length ? system : undefined, messages, cache_control: { type: "ephemeral" as const } };
           const onText = (text: string) => { acc += text; send({ t: "text", text }); };
           let final: Anthropic.Message | Anthropic.Beta.BetaMessage;

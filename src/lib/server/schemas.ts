@@ -31,20 +31,6 @@ export const userType = z.enum(["founder", "legal", "marketing", "sales", "hr", 
 const modelCode = z.string().min(1).max(100);
 
 // ---------- chat ----------
-const attachmentMeta = z.strictObject({ name: z.string().min(1).max(300), size: z.number().int().min(0).max(100 * 1024 * 1024), mime: z.string().max(150) });
-
-/**
- * Interim (until files are stored on the server in Phase 3): the browser still
- * sends file content for the current turn. Only these three shapes pass, with
- * size limits, and nothing else (no cache_control, no URL or file sources).
- */
-const B64 = /^[A-Za-z0-9+/]*={0,2}$/;
-const attachmentBlock = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("text"), text: z.string().max(400_000) }),
-  z.strictObject({ type: z.literal("image"), source: z.strictObject({ type: z.literal("base64"), media_type: z.enum(["image/png", "image/jpeg", "image/gif", "image/webp"]), data: z.string().max(7_000_000).regex(B64, "must be base64") }) }),
-  z.strictObject({ type: z.literal("document"), title: z.string().max(300).optional(), source: z.strictObject({ type: z.literal("base64"), media_type: z.literal("application/pdf"), data: z.string().max(28_000_000).regex(B64, "must be base64") }) }),
-]);
-
 export const chatSend = z.strictObject({
   chatId: id,
   /** Created by the browser per send; the same id sent twice produces one reply and one charge. */
@@ -53,8 +39,8 @@ export const chatSend = z.strictObject({
   /** The user's own text. The skill template is applied on the server. */
   content: z.string().max(200_000).default(""),
   skillId: id.optional(),
-  attachments: z.array(attachmentMeta).max(10).default([]),
-  attachmentBlocks: z.array(attachmentBlock).max(11).default([]),
+  /** Files uploaded through POST /api/files. The server checks they belong to the sender. */
+  fileIds: z.array(id).max(10).default([]),
   /** Edit: soft-delete this message and everything after it, then send. */
   replaceFrom: id.optional(),
   /** Regenerate: answer the last user message again; `content` and `skillId` are ignored. */
