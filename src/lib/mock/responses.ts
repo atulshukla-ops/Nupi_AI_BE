@@ -4,8 +4,8 @@
  * generate a plausible markdown reply per user type so the chat screen
  * can be exercised end to end (streaming, stop, regenerate, markdown).
  */
-import type { UserType } from "../types";
-import { USER_TYPES } from "../user-types";
+import type { UserType } from "@/shared/types";
+import { USER_TYPES } from "@/shared/user-types";
 
 const openers: Record<UserType, string[]> = {
   founder: ["Here is the short version for the founders.", "Leading with the recommendation:"],

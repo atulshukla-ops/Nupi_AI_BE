@@ -1,8 +1,8 @@
 /** POST { type, name, slug, description, template, icon, enabled } */
-import { requireAdmin, errorResponse, requestMeta } from "@/lib/server/auth";
-import { q, withTransaction } from "@/lib/server/db";
-import { parseBody, skillCreate } from "@/lib/server/schemas";
-import { audit, typeId, typeSettings } from "@/lib/server/repo";
+import { requireAdmin, errorResponse, requestMeta } from "@/server/auth";
+import { q, withTransaction } from "@/server/db";
+import { parseBody, skillCreate } from "@/server/schemas";
+import { audit, typeId, typeSettings } from "@/server/repo";
 export const runtime = "nodejs";
 export async function POST(req: Request) {
   try {

@@ -1,7 +1,7 @@
-import { currentUser, requireUser, errorResponse } from "@/lib/server/auth";
-import { q } from "@/lib/server/db";
-import { loadUserById, toUser, type UserRow } from "@/lib/server/repo";
-import { mePatch, parseBody } from "@/lib/server/schemas";
+import { currentUser, requireUser, errorResponse } from "@/server/auth";
+import { q } from "@/server/db";
+import { loadUserById, toUser, type UserRow } from "@/server/repo";
+import { mePatch, parseBody } from "@/server/schemas";
 export const runtime = "nodejs";
 export async function GET() {
   try { return Response.json({ user: await currentUser() }); } catch (e) { return errorResponse(e); }

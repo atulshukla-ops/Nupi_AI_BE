@@ -3,10 +3,10 @@
  * Admins and sub-admins may do everything here; granting/revoking Admin is limited to admins.
  * DELETE                   soft-deletes the person and ends their sessions
  */
-import { requireAdmin, errorResponse, HttpError, requestMeta } from "@/lib/server/auth";
-import { q, one, withTransaction } from "@/lib/server/db";
-import { adminUserAction, parseBody, parseId } from "@/lib/server/schemas";
-import { audit, listUsers, loadUserById, toUser, type UserRow } from "@/lib/server/repo";
+import { requireAdmin, errorResponse, HttpError, requestMeta } from "@/server/auth";
+import { q, one, withTransaction } from "@/server/db";
+import { adminUserAction, parseBody, parseId } from "@/server/schemas";
+import { audit, listUsers, loadUserById, toUser, type UserRow } from "@/server/repo";
 export const runtime = "nodejs";
 type Ctx = { params: Promise<{ id: string }> };
 

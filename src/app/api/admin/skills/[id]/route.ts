@@ -1,7 +1,7 @@
-import { requireAdmin, errorResponse, requestMeta } from "@/lib/server/auth";
-import { q, withTransaction } from "@/lib/server/db";
-import { parseBody, parseId, skillPatch } from "@/lib/server/schemas";
-import { audit, typeSettings } from "@/lib/server/repo";
+import { requireAdmin, errorResponse, requestMeta } from "@/server/auth";
+import { q, withTransaction } from "@/server/db";
+import { parseBody, parseId, skillPatch } from "@/server/schemas";
+import { audit, typeSettings } from "@/server/repo";
 export const runtime = "nodejs";
 type Ctx = { params: Promise<{ id: string }> };
 /** PATCH { name?, slug?, description?, template?, icon?, enabled? } */

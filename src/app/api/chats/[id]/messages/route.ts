@@ -1,6 +1,6 @@
-import { requireApproved, errorResponse, HttpError } from "@/lib/server/auth";
-import { deleteMessagesFrom, loadChat, loadMessage } from "@/lib/server/repo";
-import { parseId } from "@/lib/server/schemas";
+import { requireApproved, errorResponse, HttpError } from "@/server/auth";
+import { deleteMessagesFrom, loadChat, loadMessage } from "@/server/repo";
+import { parseId } from "@/server/schemas";
 export const runtime = "nodejs";
 type Ctx = { params: Promise<{ id: string }> };
 /**

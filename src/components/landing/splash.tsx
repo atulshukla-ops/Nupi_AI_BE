@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { Logo } from "@/components/shared/logo";
 import { Mascot } from "@/components/mascot/mascot";
-import { USER_TYPE_ORDER } from "@/lib/user-types";
+import { USER_TYPE_ORDER } from "@/shared/user-types";
 
 const KEY = "nupi-splash-seen";
 

@@ -3,7 +3,7 @@
  * Picked deterministically by day-of-year so everyone on a team sees the same
  * one for the day and it changes tomorrow.
  */
-import type { UserType } from "./types";
+import type { UserType } from "@/shared/types";
 
 export interface Greeting { line: string; quote: string; by: string }
 

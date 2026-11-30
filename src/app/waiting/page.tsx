@@ -13,7 +13,7 @@ import { Guard } from "@/components/shared/guard";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { useStore } from "@/lib/store";
 import { useShallow } from "zustand/react/shallow";
-import { USER_TYPES, typeStyle } from "@/lib/user-types";
+import { USER_TYPES, typeStyle } from "@/shared/user-types";
 import { Mascot } from "@/components/mascot/mascot";
 import { Logo } from "@/components/shared/logo";
 import { ThemeToggle } from "@/components/shared/theme-toggle";

@@ -6,7 +6,7 @@ import "server-only";
  */
 import { q, one, withTransaction } from "./db";
 import type { HistoryRow, StoredBlock } from "./chat/prompt";
-import type { Chat, Message, ModelId, Skill, TypeSettings, UsageEntry, User, UserType } from "@/lib/types";
+import type { Chat, Message, ModelId, Skill, TypeSettings, UsageEntry, User, UserType } from "@/shared/types";
 
 export interface UserRow {
   users_master_id: string; email: string; full_name: string | null; avatar_url: string | null; job_title: string | null; phone: string | null;

@@ -1,6 +1,6 @@
-import { requireApproved, errorResponse, requestMeta } from "@/lib/server/auth";
-import { createChat } from "@/lib/server/repo";
-import { chatCreate, parseBody } from "@/lib/server/schemas";
+import { requireApproved, errorResponse, requestMeta } from "@/server/auth";
+import { createChat } from "@/server/repo";
+import { chatCreate, parseBody } from "@/server/schemas";
 export const runtime = "nodejs";
 /** POST { model } */
 export async function POST(req: Request) {

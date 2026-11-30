@@ -1,7 +1,7 @@
-import { requireApproved, errorResponse, HttpError } from "@/lib/server/auth";
-import { q, withTransaction } from "@/lib/server/db";
-import { chatPatch, parseBody, parseId } from "@/lib/server/schemas";
-import { loadChat } from "@/lib/server/repo";
+import { requireApproved, errorResponse, HttpError } from "@/server/auth";
+import { q, withTransaction } from "@/server/db";
+import { chatPatch, parseBody, parseId } from "@/server/schemas";
+import { loadChat } from "@/server/repo";
 export const runtime = "nodejs";
 type Ctx = { params: Promise<{ id: string }> };
 /** PATCH { title?, pinned?, model? } */

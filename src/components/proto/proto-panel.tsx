@@ -9,7 +9,7 @@ import { useRouter } from "next/navigation";
 import { FlaskConical, X } from "lucide-react";
 import { useStore } from "@/lib/store";
 import { useHydrated } from "@/hooks/use-hydrated";
-import { USER_TYPES } from "@/lib/user-types";
+import { USER_TYPES } from "@/shared/user-types";
 import { useMonthlyCredit } from "@/hooks/use-selectors";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";

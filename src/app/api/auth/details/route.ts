@@ -1,8 +1,8 @@
 /** POST { fullName, jobTitle, phone, reason } — completes a pending sign-up. */
-import { requireUser, errorResponse, requestMeta } from "@/lib/server/auth";
-import { q } from "@/lib/server/db";
-import { loadUserById, toUser, type UserRow } from "@/lib/server/repo";
-import { parseBody, signupDetails } from "@/lib/server/schemas";
+import { requireUser, errorResponse, requestMeta } from "@/server/auth";
+import { q } from "@/server/db";
+import { loadUserById, toUser, type UserRow } from "@/server/repo";
+import { parseBody, signupDetails } from "@/server/schemas";
 export const runtime = "nodejs";
 export async function POST(req: Request) {
   try {

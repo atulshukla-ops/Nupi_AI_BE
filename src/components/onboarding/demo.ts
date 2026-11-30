@@ -1,5 +1,5 @@
 /** Tiny scripted demos per team for the playable onboarding stage and the guided tour. */
-import type { UserType } from "@/lib/types";
+import type { UserType } from "@/shared/types";
 
 export interface Demo { chip: string; prompt: string; reply: string }
 

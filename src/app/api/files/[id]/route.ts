@@ -3,9 +3,9 @@
  * message's link to it, the stored bytes and the Anthropic copy. Messages that
  * used it stay, and tell the model the file has been deleted.
  */
-import { requireApproved, errorResponse } from "@/lib/server/auth";
-import { removeFile } from "@/lib/server/files/service";
-import { parseId } from "@/lib/server/schemas";
+import { requireApproved, errorResponse } from "@/server/auth";
+import { removeFile } from "@/server/files/service";
+import { parseId } from "@/server/schemas";
 export const runtime = "nodejs";
 
 export async function DELETE(_req: Request, { params }: { params: Promise<{ id: string }> }) {

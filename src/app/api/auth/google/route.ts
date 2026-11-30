@@ -1,8 +1,8 @@
 /** POST { accessToken | credential, type? } — verifies the Google token and signs in. */
-import { verifyGoogleAccessToken, verifyGoogleIdToken } from "@/lib/server/google";
-import { signIn } from "@/lib/server/signin";
-import { errorResponse } from "@/lib/server/auth";
-import { googleSignIn, parseBody } from "@/lib/server/schemas";
+import { verifyGoogleAccessToken, verifyGoogleIdToken } from "@/server/google";
+import { signIn } from "@/server/signin";
+import { errorResponse } from "@/server/auth";
+import { googleSignIn, parseBody } from "@/server/schemas";
 export const runtime = "nodejs";
 export async function POST(req: Request) {
   try {

@@ -7,7 +7,7 @@
  * Lives outside React so navigating between chats does not interrupt a reply.
  */
 import { create } from "zustand";
-import type { Attachment, ModelId, UserType } from "../types";
+import type { Attachment, ModelId, UserType } from "@/shared/types";
 import { useStore } from "../store";
 
 interface StreamState { activeMessageId: string | null; activeChatId: string | null }

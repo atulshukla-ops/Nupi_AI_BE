@@ -3,7 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { cookies, headers } from "next/headers";
 import { q, one } from "./db";
 import { loadUserById, type UserRow, toUser } from "./repo";
-import type { User } from "@/lib/types";
+import type { User } from "@/shared/types";
 
 export const COOKIE = "nupi_session";
 const DAYS = 14;

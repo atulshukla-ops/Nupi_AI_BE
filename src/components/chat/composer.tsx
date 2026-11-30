@@ -10,7 +10,7 @@ import { ArrowUp, CornerDownLeft, FileText, FolderOpen, Image as ImageIcon, Layo
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
-import type { Attachment, Skill } from "@/lib/types";
+import type { Attachment, Skill } from "@/shared/types";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";

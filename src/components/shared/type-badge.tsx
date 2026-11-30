@@ -1,6 +1,6 @@
 import { cn } from "@/lib/utils";
-import type { UserType } from "@/lib/types";
-import { USER_TYPES, typeStyle } from "@/lib/user-types";
+import type { UserType } from "@/shared/types";
+import { USER_TYPES, typeStyle } from "@/shared/user-types";
 
 /** Pill showing the user type in its accent colour. */
 export function TypeBadge({ type, className, size = "sm" }: { type: UserType; className?: string; size?: "sm" | "md" }) {

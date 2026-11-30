@@ -8,8 +8,8 @@
 import { useRef } from "react";
 import { motion, useMotionValue, useReducedMotion, useSpring, useTransform, AnimatePresence } from "motion/react";
 import Image from "next/image";
-import type { Skill, UserType } from "@/lib/types";
-import { typeStyle } from "@/lib/user-types";
+import type { Skill, UserType } from "@/shared/types";
+import { typeStyle } from "@/shared/user-types";
 
 const SPARKS = [
   { x: "8%", y: "22%", s: 10, d: 0 }, { x: "88%", y: "18%", s: 7, d: 1.2 }, { x: "92%", y: "62%", s: 9, d: 2.1 },

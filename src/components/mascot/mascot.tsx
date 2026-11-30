@@ -11,8 +11,8 @@
 import Image from "next/image";
 import { motion, useReducedMotion } from "motion/react";
 import { cn } from "@/lib/utils";
-import type { UserType } from "@/lib/types";
-import { USER_TYPES, typeStyle } from "@/lib/user-types";
+import type { UserType } from "@/shared/types";
+import { USER_TYPES, typeStyle } from "@/shared/user-types";
 
 export type MascotPose = "idle" | "wave" | "thinking" | "sleeping" | "ticket" | "still";
 

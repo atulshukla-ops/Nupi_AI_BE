@@ -5,9 +5,9 @@
  * The file is checked by its bytes, stored in our storage, and recorded for its
  * owner. Sending it to the model happens later, by id, in POST /api/chat.
  */
-import { requireApproved, errorResponse, HttpError } from "@/lib/server/auth";
-import { listLibrary, saveUpload } from "@/lib/server/files/service";
-import { MAX_FILE_BYTES } from "@/lib/server/files/detect";
+import { requireApproved, errorResponse, HttpError } from "@/server/auth";
+import { listLibrary, saveUpload } from "@/server/files/service";
+import { MAX_FILE_BYTES } from "@/server/files/detect";
 export const runtime = "nodejs";
 
 export async function GET() {

@@ -1,6 +1,6 @@
-import { requireApproved, errorResponse, HttpError } from "@/lib/server/auth";
-import { q, one } from "@/lib/server/db";
-import { messagePatch, parseBody, parseId } from "@/lib/server/schemas";
+import { requireApproved, errorResponse, HttpError } from "@/server/auth";
+import { q, one } from "@/server/db";
+import { messagePatch, parseBody, parseId } from "@/server/schemas";
 export const runtime = "nodejs";
 type Ctx = { params: Promise<{ id: string }> };
 /** PATCH { rating?: "up"|"down"|null } */

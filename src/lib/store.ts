@@ -7,8 +7,8 @@
  */
 import { create } from "zustand";
 import { toast } from "sonner";
-import type { Chat, Message, ModelId, Skill, TypeSettings, UsageEntry, User, UserType } from "./types";
-import { COMPANY, MODELS, USER_TYPE_ORDER } from "./user-types";
+import type { Chat, Message, ModelId, Skill, TypeSettings, UsageEntry, User, UserType } from "@/shared/types";
+import { COMPANY, MODELS, USER_TYPE_ORDER } from "@/shared/user-types";
 import { estimateTokens, mockTitle } from "./mock/responses";
 import { api, ApiError } from "./api";
 

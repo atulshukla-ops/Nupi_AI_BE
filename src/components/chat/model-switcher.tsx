@@ -4,8 +4,8 @@ import { useState } from "react";
 import { Check, ChevronDown } from "lucide-react";
 import { motion } from "motion/react";
 import { cn } from "@/lib/utils";
-import type { ModelId } from "@/lib/types";
-import { MODELS } from "@/lib/user-types";
+import type { ModelId } from "@/shared/types";
+import { MODELS } from "@/shared/user-types";
 import { Icon3D } from "@/components/shared/icon3d";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 

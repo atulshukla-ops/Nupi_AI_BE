@@ -8,8 +8,8 @@ import { useEffect, useState } from "react";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { COMPANY, USER_TYPES } from "@/lib/user-types";
-import type { UserType } from "@/lib/types";
+import { COMPANY, USER_TYPES } from "@/shared/user-types";
+import type { UserType } from "@/shared/types";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 
 interface Props {

@@ -6,7 +6,7 @@
  *   company credit, daily message cap, model allowed for the team, the skill
  *   template, and the conversation history.
  *
- * Body (see `chatSend` in lib/server/schemas.ts):
+ * Body (see `chatSend` in src/server/schemas.ts):
  *   { chatId, requestId, model, content, skillId?, fileIds?, replaceFrom?, regenerate? }
  *   content          = the user's own text; the skill template is applied here, never in the browser
  *   requestId        = idempotency key; the same id sent twice yields one reply and one charge
@@ -17,14 +17,14 @@
  * Streams NDJSON: {t:"start",messageId,userMessageId} · {t:"text",text} · {t:"done",usage,status,stopReason} · {t:"error",message,code}
  */
 import Anthropic from "@anthropic-ai/sdk";
-import { anthropic } from "@/lib/server/anthropic";
-import { requireApproved, errorResponse, HttpError } from "@/lib/server/auth";
-import { q, one, withTransaction } from "@/lib/server/db";
-import { chatPromptSnapshot, companySettings, deleteMessagesFrom, findReplyByRequestId, finishReply, insertMessage, listHistory, loadChat, loadSkillFor, spendSnapshot } from "@/lib/server/repo";
-import { costUsd as costOf, estimatedUsage, pricesFromRow, promptTokens, usageFromApi, type TokenUsage } from "@/lib/server/billing/pricing";
-import { chatSend, parseBody } from "@/lib/server/schemas";
-import { buildUserBlocks, fileRefIds, replyStatus, toMessages } from "@/lib/server/chat/prompt";
-import { attachFiles, resolveFileBlocks } from "@/lib/server/files/service";
+import { anthropic } from "@/server/anthropic";
+import { requireApproved, errorResponse, HttpError } from "@/server/auth";
+import { q, one, withTransaction } from "@/server/db";
+import { chatPromptSnapshot, companySettings, deleteMessagesFrom, findReplyByRequestId, finishReply, insertMessage, listHistory, loadChat, loadSkillFor, spendSnapshot } from "@/server/repo";
+import { costUsd as costOf, estimatedUsage, pricesFromRow, promptTokens, usageFromApi, type TokenUsage } from "@/server/billing/pricing";
+import { chatSend, parseBody } from "@/server/schemas";
+import { buildUserBlocks, fileRefIds, replyStatus, toMessages } from "@/server/chat/prompt";
+import { attachFiles, resolveFileBlocks } from "@/server/files/service";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;

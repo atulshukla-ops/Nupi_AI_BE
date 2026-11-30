@@ -6,7 +6,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "pg";
 import { loadEnv } from "./env";
-import { dbConfig } from "../src/lib/db-config";
+import { dbConfig } from "../src/server/db-config";
 
 loadEnv();
 const url = process.env.DATABASE_URL;

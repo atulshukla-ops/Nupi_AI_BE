@@ -8,7 +8,7 @@ import { Logo } from "@/components/shared/logo";
 import { Button } from "@/components/ui/button";
 import { ThemeToggle } from "@/components/shared/theme-toggle";
 
-import { USER_TYPES, typeStyle } from "@/lib/user-types";
+import { USER_TYPES, typeStyle } from "@/shared/user-types";
 
 function nextMonthFirst() {
   const d = new Date();

@@ -3,8 +3,8 @@
 import { useState } from "react";
 import { FileText, Image as ImageIcon, X } from "lucide-react";
 import { cn } from "@/lib/utils";
-import type { Attachment, Skill, UserType } from "@/lib/types";
-import { MODELS, USER_TYPES } from "@/lib/user-types";
+import type { Attachment, Skill, UserType } from "@/shared/types";
+import { MODELS, USER_TYPES } from "@/shared/user-types";
 import { Button } from "@/components/ui/button";
 import { Mascot } from "@/components/mascot/mascot";
 import { SkillIcon } from "./skill-icon";

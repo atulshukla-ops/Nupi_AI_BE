@@ -25,7 +25,7 @@ the key `nupi-ai-prototype`; use **Prototype → Reset all data** to start fresh
 
 Brand: the official NUPI mark is `public/brand/nupi-mark.png` (from nupi.co.in) and the palette follows it (navy ink, teal signature). Fonts are Sora (headings) and Plus Jakarta Sans (body). 3D icons in `public/icons3d` come from Microsoft's Fluent 3D emoji set (MIT licence).
 
-Mascot art lives in `public/mascots/<type>.png` (founder, legal, marketing, sales, hr, qa, finance). Hidden prompts in `src/lib/seed/seed.json` carry NUPI company facts taken from nupi.co.in (IRIS, AURA, MANDI, Offers Engine, Retail Intelligence) and each team has eight or nine slash-command skills with full prompt templates, including `/write-prompt` for everyone and Reel, LinkedIn, Instagram and X skills for Marketing. System prompts follow a fixed structure: role, audience, tone, company facts, always/never, output patterns, quality bar, universal rules.
+Mascot art lives in `public/mascots/<type>.png` (founder, legal, marketing, sales, hr, qa, finance). Hidden prompts in `src/shared/seed/seed.json` carry NUPI company facts taken from nupi.co.in (IRIS, AURA, MANDI, Offers Engine, Retail Intelligence) and each team has eight or nine slash-command skills with full prompt templates, including `/write-prompt` for everyone and Reel, LinkedIn, Instagram and X skills for Marketing. System prompts follow a fixed structure: role, audience, tone, company facts, always/never, output patterns, quality bar, universal rules.
 
 ## Models
 
@@ -62,16 +62,32 @@ Exists only in this stage and is removed with the real backend.
 
 ## Where things live
 
-| Path | Purpose |
-|---|---|
-| `src/lib/types.ts` | Domain types (map 1:1 to future Supabase tables) |
-| `src/lib/user-types.ts` | Seven types: labels, mascots, accent colours, model defaults, company constants |
-| `src/lib/seed/seed.json` | Hidden prompts + prebuilt skills per type (editable by Admin in-app) |
-| `src/lib/seed/users.ts` | Seed users, chats, usage |
-| `src/lib/store.ts` | Mock store (zustand + localStorage). Each action is shaped like the future Supabase call |
-| `src/lib/mock/stream.ts` | Fake streaming engine; replaced by `/api/chat` + Anthropic SDK |
-| `src/components/mascot/mascot.tsx` | Mascot placeholder; swap the body for the real WebP renders |
-| `src/app/signup`, `waiting`, `chat`, `settings`, `admin/*`, `privacy`, `paused` | Pages |
+One app, one language. The frontend and the backend are both written in **TypeScript** and ship together as a single **Next.js** application: there is one repository, one install and one deploy. The frontend is React; the backend is Next.js API routes running on Node.js, talking to PostgreSQL and the Claude API.
+
+The folders say which side a file belongs to:
+
+| Folder | Side | What is in it |
+|---|---|---|
+| `src/app/api/` | **Backend** | The HTTP endpoints (`/api/chat`, `/api/files`, `/api/admin/*`, ...). Each file is thin: check the session, validate the body, call `src/server`. |
+| `src/server/` | **Backend** | All server logic. Never imported by browser code: the files that touch the database, sessions or API keys start with `import "server-only"`, which fails the build if a browser file imports them. |
+| `src/server/chat/` | Backend | How a prompt is built and replayed. |
+| `src/server/billing/` | Backend | Token prices and cost calculation. |
+| `src/server/files/` | Backend | Upload checks, storage, the Files API. |
+| `src/server/db.ts`, `repo.ts`, `auth.ts`, `schemas.ts` | Backend | Database pool and transactions, SQL, sessions and guards, request validation. |
+| `db/migrations/` | Backend | SQL migrations, applied in order by `pnpm db:migrate`. |
+| `scripts/` | Backend | `migrate.ts`, `seed.ts`. |
+| `src/app/` (everything except `api/`) | **Frontend** | Pages: landing, sign-up, chat, settings, admin. |
+| `src/components/` | **Frontend** | React components (chat, admin, landing, shared, `ui`). |
+| `src/hooks/` | Frontend | React hooks. |
+| `src/lib/` | **Frontend** | Browser code: `store.ts` (state), `api.ts` (fetch wrapper), `chat/stream.ts` (reads the reply stream). |
+| `src/shared/` | Both | Plain types and constants used by both sides: `types.ts`, `user-types.ts`, `seed/` (starting prompts and skills). No database or browser code. |
+| `public/` | Frontend | Logo, mascots, icons. |
+
+Rules that keep the two sides apart:
+
+- Browser code (`src/components`, `src/lib`, `src/hooks`, pages) must not import from `src/server`. The build fails if it does.
+- `src/server` must not import from `src/components`, `src/lib` or `src/hooks`.
+- Both sides may import from `src/shared`.
 
 ## Next stage (not started)
 
@@ -104,7 +120,7 @@ pnpm dev
 
 The browser makes one call, `POST /api/chat`, with the user's own text, an optional `skillId`, and a `requestId` it generates per send. The server saves the turn, applies the skill template from the database, builds the prompt, and streams the reply. The blocks sent to the model are stored in `chat_messages.content_blocks` and replayed unchanged on later turns. Sending the same `requestId` twice returns the first reply instead of generating and charging again. Edit and Regenerate use the same call (`replaceFrom`, `regenerate`).
 
-Request bodies are validated with Zod (`src/lib/server/schemas.ts`); multi-step writes run in one transaction (`withTransaction` in `src/lib/server/db.ts`).
+Request bodies are validated with Zod (`src/server/schemas.ts`); multi-step writes run in one transaction (`withTransaction` in `src/server/db.ts`).
 
 ### Files
 
@@ -124,7 +140,7 @@ The reverse proxy in front of the app must allow request bodies of at least 32 M
 
 Every model call caches the unchanged start of the request. The team prompt is the first cached block (kept for an hour and shared by every chat of that team), the person's instructions come next, and a moving breakpoint follows the end of the conversation. A chat keeps the team prompt and instructions it started with (`chat_master.system_prompt_snapshot`, `instructions_snapshot`), so an admin's prompt edit or a change to personal instructions applies to new chats and never invalidates the cache of a running one. Never add anything that changes per request (dates, ids) to the system blocks.
 
-Cost is computed in `src/lib/server/billing/pricing.ts` from the usage the API reports, in five classes: uncached input, 5-minute cache writes, 1-hour cache writes, cache reads and output. The prices are columns on `ai_model_master`, including the Haiku 5.5 step above 100,000 prompt tokens. `ai_request_logs.request_tokens` is the whole prompt; `cache_read_tokens`, `cache_write_5m_tokens` and `cache_write_1h_tokens` break it down. Cache hit rate for a period is `sum(cache_read_tokens) / sum(request_tokens)`.
+Cost is computed in `src/server/billing/pricing.ts` from the usage the API reports, in five classes: uncached input, 5-minute cache writes, 1-hour cache writes, cache reads and output. The prices are columns on `ai_model_master`, including the Haiku 5.5 step above 100,000 prompt tokens. `ai_request_logs.request_tokens` is the whole prompt; `cache_read_tokens`, `cache_write_5m_tokens` and `cache_write_1h_tokens` break it down. Cache hit rate for a period is `sum(cache_read_tokens) / sum(request_tokens)`.
 
 The previous and new text of a team prompt edit are stored in `admin_audit_log.details`, which is the prompt history.
 

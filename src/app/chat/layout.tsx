@@ -6,7 +6,7 @@
 import { useState } from "react";
 import { Guard } from "@/components/shared/guard";
 import { useCurrentUser } from "@/hooks/use-current-user";
-import { typeStyle } from "@/lib/user-types";
+import { typeStyle } from "@/shared/user-types";
 import { Sidebar } from "@/components/chat/sidebar";
 import { CreditBanner } from "@/components/chat/credit-banner";
 import { ChatShellContext } from "@/components/chat/chat-shell-context";

@@ -7,8 +7,8 @@
 import { useState } from "react";
 import { useMonthlyCredit, useUsage } from "@/hooks/use-selectors";
 import { useStore } from "@/lib/store";
-import { COMPANY, USER_TYPES, USER_TYPE_ORDER, typeStyle } from "@/lib/user-types";
-import type { UserType } from "@/lib/types";
+import { COMPANY, USER_TYPES, USER_TYPE_ORDER, typeStyle } from "@/shared/user-types";
+import type { UserType } from "@/shared/types";
 import { cn } from "@/lib/utils";
 import { Mascot } from "@/components/mascot/mascot";
 

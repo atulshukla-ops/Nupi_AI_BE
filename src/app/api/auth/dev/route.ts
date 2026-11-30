@@ -6,10 +6,10 @@
  *   - NEXT_PUBLIC_GOOGLE_SIGNIN=off   (shows the test picker in the UI)
  *   - NODE_ENV is not "production"
  */
-import { signIn } from "@/lib/server/signin";
-import { errorResponse } from "@/lib/server/auth";
-import { q } from "@/lib/server/db";
-import { devSignIn, parseBody } from "@/lib/server/schemas";
+import { signIn } from "@/server/signin";
+import { errorResponse } from "@/server/auth";
+import { q } from "@/server/db";
+import { devSignIn, parseBody } from "@/server/schemas";
 export const runtime = "nodejs";
 const enabled = () => process.env.ALLOW_DEV_SIGNIN === "1" && process.env.NEXT_PUBLIC_GOOGLE_SIGNIN === "off" && process.env.NODE_ENV !== "production";
 /** GET — people available in the test picker. */

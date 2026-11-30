@@ -3,8 +3,8 @@
 import { useState } from "react";
 import { Check, CircleHelp, Menu, PanelRight, Pencil } from "lucide-react";
 import { cn } from "@/lib/utils";
-import type { Chat, ModelId, UserType } from "@/lib/types";
-import { USER_TYPES, modelsFor } from "@/lib/user-types";
+import type { Chat, ModelId, UserType } from "@/shared/types";
+import { USER_TYPES, modelsFor } from "@/shared/user-types";
 import { Mascot } from "@/components/mascot/mascot";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";

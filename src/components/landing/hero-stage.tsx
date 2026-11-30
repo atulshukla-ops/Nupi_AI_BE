@@ -7,8 +7,8 @@
 import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useMotionValue, useReducedMotion, useSpring, useTransform } from "motion/react";
 import { cn } from "@/lib/utils";
-import type { UserType } from "@/lib/types";
-import { USER_TYPES, USER_TYPE_ORDER, typeStyle } from "@/lib/user-types";
+import type { UserType } from "@/shared/types";
+import { USER_TYPES, USER_TYPE_ORDER, typeStyle } from "@/shared/user-types";
 import { Mascot } from "@/components/mascot/mascot";
 
 const SLOTS: Record<UserType, { x: number; y: number; depth: number; size: number }> = {

@@ -1,7 +1,7 @@
 import "server-only";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Pool, type PoolClient, type QueryResultRow } from "pg";
-import { dbConfig } from "@/lib/db-config";
+import { dbConfig } from "@/server/db-config";
 
 declare global {
   var __nupiPool: Pool | undefined;

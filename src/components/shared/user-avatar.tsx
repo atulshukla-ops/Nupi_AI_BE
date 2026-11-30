@@ -1,6 +1,6 @@
 import { cn } from "@/lib/utils";
-import type { User } from "@/lib/types";
-import { typeStyle } from "@/lib/user-types";
+import type { User } from "@/shared/types";
+import { typeStyle } from "@/shared/user-types";
 
 /** Initials avatar tinted with the person's team colour. Used wherever another person is shown. */
 export function UserAvatar({ user, size = 40, className }: { user: Pick<User, "fullName" | "type">; size?: number; className?: string }) {

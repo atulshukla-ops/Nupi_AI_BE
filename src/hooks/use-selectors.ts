@@ -7,8 +7,8 @@
 import { useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useStore, selectUserChats, selectChatMessages, selectPendingUsers } from "@/lib/store";
-import type { UserType } from "@/lib/types";
-import { COMPANY, USER_TYPE_ORDER } from "@/lib/user-types";
+import type { UserType } from "@/shared/types";
+import { COMPANY, USER_TYPE_ORDER } from "@/shared/user-types";
 
 export function useUserChats(userId: string) {
   return useStore(useShallow((s) => selectUserChats(s, userId)));

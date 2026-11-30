@@ -9,7 +9,7 @@ import { Guard } from "@/components/shared/guard";
 import { useBudgetTotals, usePendingCount } from "@/hooks/use-selectors";
 import { useStore } from "@/lib/store";
 import { useCurrentUser } from "@/hooks/use-current-user";
-import { typeStyle } from "@/lib/user-types";
+import { typeStyle } from "@/shared/user-types";
 import { Logo } from "@/components/shared/logo";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";

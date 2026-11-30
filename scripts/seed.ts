@@ -7,10 +7,10 @@
  */
 import { Client } from "pg";
 import { loadEnv } from "./env";
-import { dbConfig } from "../src/lib/db-config";
-import seed from "../src/lib/seed/seed.json";
-import { SEED_USERS } from "../src/lib/seed/users";
-import { USER_TYPES, USER_TYPE_ORDER, MODELS, MODEL_CACHE_PRICES, MODEL_ORDER, COMPANY } from "../src/lib/user-types";
+import { dbConfig } from "../src/server/db-config";
+import seed from "../src/shared/seed/seed.json";
+import { SEED_USERS } from "../src/shared/seed/users";
+import { USER_TYPES, USER_TYPE_ORDER, MODELS, MODEL_CACHE_PRICES, MODEL_ORDER, COMPANY } from "../src/shared/user-types";
 
 loadEnv();
 const url = process.env.DATABASE_URL;

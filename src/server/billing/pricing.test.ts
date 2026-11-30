@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { costUsd, estimatedUsage, promptTokens, usageFromApi, type Prices, type TokenUsage } from "./pricing";
-import { MODEL_CACHE_PRICES, MODELS } from "../../user-types";
+import { MODEL_CACHE_PRICES, MODELS } from "../../shared/user-types";
 
 const prices = (id: keyof typeof MODELS): Prices => ({ input: MODELS[id].inPer1M, output: MODELS[id].outPer1M, ...MODEL_CACHE_PRICES[id] });
 const sonnet = prices("claude-sonnet-5-5");

@@ -14,8 +14,8 @@ import { Crown, PauseCircle, Pencil, PlayCircle, Power, Search, Shield, ShieldCh
 import { toast } from "sonner";
 import { useStore } from "@/lib/store";
 import { useTeamAllocation, useUserSpend } from "@/hooks/use-selectors";
-import type { User, UserType } from "@/lib/types";
-import { USER_TYPES, USER_TYPE_ORDER, typeStyle } from "@/lib/user-types";
+import type { User, UserType } from "@/shared/types";
+import { USER_TYPES, USER_TYPE_ORDER, typeStyle } from "@/shared/user-types";
 import { cn } from "@/lib/utils";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { UserAvatar } from "@/components/shared/user-avatar";

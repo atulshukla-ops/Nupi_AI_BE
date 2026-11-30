@@ -2,7 +2,7 @@ import "server-only";
 import { q, one, withTransaction } from "./db";
 import { companySettings, loadUserByEmail, toUser, typeId, type UserRow } from "./repo";
 import { createSession, HttpError, requestMeta } from "./auth";
-import type { UserType } from "@/lib/types";
+import type { UserType } from "@/shared/types";
 
 export type SignInOutcome = "existing" | "new" | "pending" | "wrong-domain" | "switched-off" | "rejected";
 

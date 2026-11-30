@@ -1,6 +1,6 @@
 /** Everything the client store needs after sign-in, in one round trip. */
-import { currentUser, errorResponse } from "@/lib/server/auth";
-import { companySettings, listChats, listMessagesForUser, listUsers, monthUsageAll, monthUsageFor, spendSnapshot, typeSettings } from "@/lib/server/repo";
+import { currentUser, errorResponse } from "@/server/auth";
+import { companySettings, listChats, listMessagesForUser, listUsers, monthUsageAll, monthUsageFor, spendSnapshot, typeSettings } from "@/server/repo";
 export const runtime = "nodejs";
 export async function GET() {
   try {

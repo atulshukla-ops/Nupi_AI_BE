@@ -1,8 +1,8 @@
 /** PATCH { systemPrompt?, defaultModel?, monthlyBudgetUsd? } */
-import { requireAdmin, errorResponse, requestMeta, HttpError } from "@/lib/server/auth";
-import { q, withTransaction } from "@/lib/server/db";
-import { adminTypePatch, parseBody } from "@/lib/server/schemas";
-import { audit, typeSettings } from "@/lib/server/repo";
+import { requireAdmin, errorResponse, requestMeta, HttpError } from "@/server/auth";
+import { q, withTransaction } from "@/server/db";
+import { adminTypePatch, parseBody } from "@/server/schemas";
+import { audit, typeSettings } from "@/server/repo";
 export const runtime = "nodejs";
 export async function PATCH(req: Request, { params }: { params: Promise<{ type: string }> }) {
   try {
