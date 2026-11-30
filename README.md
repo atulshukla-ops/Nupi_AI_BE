@@ -97,7 +97,26 @@ pnpm dev
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_WORKSPACE_ID` | Server-only model access. |
 | `NEXT_PUBLIC_GOOGLE_CLIENT_ID` | Google Identity Services button on `/signup`; the server verifies the ID token against it. |
 | `NEXT_PUBLIC_GOOGLE_SIGNIN=off` | Sign-in button opens a test-account picker backed by `/api/auth/dev` (never active in production). Remove once Google allows the origin. |
+| `ALLOW_DEV_SIGNIN=1` | Server-only switch that the test picker also needs. It lets anyone sign in as anyone by email, so set it only on your own machine, never on a shared or deployed environment. |
 | `NEXT_PUBLIC_ADMIN_EMAILS` | Emails seeded as approved Founder admins. |
+
+### Sending a message
+
+The browser makes one call, `POST /api/chat`, with the user's own text, an optional `skillId`, and a `requestId` it generates per send. The server saves the turn, applies the skill template from the database, builds the prompt, and streams the reply. The blocks sent to the model are stored in `chat_messages.content_blocks` and replayed unchanged on later turns. Sending the same `requestId` twice returns the first reply instead of generating and charging again. Edit and Regenerate use the same call (`replaceFrom`, `regenerate`).
+
+File bytes still stay in the browser: they are sent for the current turn only, and later turns carry a note that the file is no longer attached. Server-side file storage replaces this.
+
+Request bodies are validated with Zod (`src/lib/server/schemas.ts`); multi-step writes run in one transaction (`withTransaction` in `src/lib/server/db.ts`).
+
+### Checks
+
+```bash
+pnpm typecheck   # tsc --noEmit
+pnpm lint
+pnpm test        # unit tests for the prompt-building rules (node:test through tsx)
+```
+
+Run `pnpm db:migrate` after pulling: migration `0003` adds the columns the chat route needs.
 
 ### Schema
 

@@ -4,7 +4,8 @@ import "server-only";
  * (User, Chat, Message, TypeSettings, Skill, UsageEntry). Ids are bigints
  * and travel as strings.
  */
-import { q, one } from "./db";
+import { q, one, withTransaction } from "./db";
+import type { Block, HistoryRow } from "./chat/prompt";
 import type { Chat, Message, ModelId, Skill, TypeSettings, UsageEntry, User, UserType } from "@/lib/types";
 
 export interface UserRow {
@@ -31,7 +32,8 @@ export function toUser(r: UserRow): User {
     jobTitle: r.job_title ?? "",
     phone: r.phone ?? "",
     reason: r.access_reason ?? "",
-    type: r.type_code ?? "founder",
+    // A person with no team must never fall back to the most privileged one.
+    type: r.type_code ?? "qa",
     status: r.approval_status,
     active: r.is_active,
     creditBudgetUsd: Number(r.quota_usd ?? 0),
@@ -103,13 +105,13 @@ export async function createChat(userId: string, model: string, ip: string | nul
   return (await loadChat(r!.chat_master_id, userId))!;
 }
 
-interface MsgRow { chat_messages_id: string; chat_master_id: string; role: "user" | "assistant"; content: string; model_code: string | null; skill_master_id: string | null; rating: number | null; is_stopped: boolean; created_on: Date; attachments: { id: string; name: string; size: number; mime: string }[] | null }
+interface MsgRow { chat_messages_id: string; chat_master_id: string; role: "user" | "assistant"; content: string; model_code: string | null; skill_master_id: string | null; rating: number | null; is_stopped: boolean; status: string; stop_reason: string | null; created_on: Date; attachments: { id: string; name: string; size: number; mime: string }[] | null }
 const toMessage = (m: MsgRow): Message => ({
   id: m.chat_messages_id, chatId: m.chat_master_id, role: m.role, content: m.content, createdAt: m.created_on.toISOString(),
-  rating: m.rating === 1 ? "up" : m.rating === -1 ? "down" : null, stopped: m.is_stopped, model: (m.model_code ?? undefined) as ModelId | undefined,
+  rating: m.rating === 1 ? "up" : m.rating === -1 ? "down" : null, stopped: m.is_stopped, status: m.status as Message["status"], stopReason: m.stop_reason, model: (m.model_code ?? undefined) as ModelId | undefined,
   skillId: m.skill_master_id ?? undefined, attachments: m.attachments ?? undefined,
 });
-const MSG_SQL = `SELECT m.chat_messages_id, m.chat_master_id, m.role, m.content, am.model_code, m.skill_master_id, m.rating, m.is_stopped, m.created_on,
+const MSG_SQL = `SELECT m.chat_messages_id, m.chat_master_id, m.role, m.content, am.model_code, m.skill_master_id, m.rating, m.is_stopped, m.status, m.stop_reason, m.created_on,
   (SELECT json_agg(json_build_object('id', a.chat_attachments_id::text, 'name', a.file_name, 'size', a.size_bytes, 'mime', a.mime_type)) FROM chat_attachments a WHERE a.chat_messages_id=m.chat_messages_id AND a.is_deleted=false) AS attachments
   FROM chat_messages m LEFT JOIN ai_model_master am ON am.ai_model_master_id=m.ai_model_master_id`;
 
@@ -119,17 +121,55 @@ export const listMessages = async (chatId: string) =>
   (await q<MsgRow>(`${MSG_SQL} WHERE m.chat_master_id=$1::bigint AND m.is_deleted=false ORDER BY m.created_on, m.chat_messages_id`, [chatId])).map(toMessage);
 export const loadMessage = async (id: string) => { const r = await one<MsgRow>(`${MSG_SQL} WHERE m.chat_messages_id=$1::bigint`, [id]); return r ? toMessage(r) : null; };
 
-export async function insertMessage(a: { chatId: string; userId: string; role: "user" | "assistant"; content: string; model?: string | null; skillId?: string | null; attachments?: { name: string; size: number; mime: string }[] }) {
-  const r = await one<{ chat_messages_id: string }>(
-    `INSERT INTO chat_messages (chat_master_id, role, content, ai_model_master_id, skill_master_id, created_by, created_on)
-     VALUES ($1::bigint,$2,$3,(SELECT ai_model_master_id FROM ai_model_master WHERE model_code=$4 AND is_deleted=false),$5::bigint,$6::bigint,now()) RETURNING chat_messages_id`,
-    [a.chatId, a.role, a.content, a.model ?? null, a.skillId ?? null, a.userId]);
-  const id = r!.chat_messages_id;
-  for (const f of a.attachments ?? []) {
-    await q(`INSERT INTO chat_attachments (chat_messages_id, file_name, mime_type, size_bytes, created_by, created_on) VALUES ($1::bigint,$2,$3,$4,$5::bigint,now())`, [id, f.name.slice(0, 300), f.mime.slice(0, 150), f.size, a.userId]);
-  }
-  await q(`UPDATE chat_master SET last_message_on=now(), modified_on=now(), modified_by=$2::bigint WHERE chat_master_id=$1::bigint`, [a.chatId, a.userId]);
-  return (await loadMessage(id))!;
+export interface NewMessage {
+  chatId: string; userId: string; role: "user" | "assistant"; content: string; model?: string | null; skillId?: string | null;
+  attachments?: { name: string; size: number; mime: string }[];
+  /** Exactly what was sent to the model for this turn (user rows). */
+  contentBlocks?: Block[] | null;
+  status?: "streaming" | "complete";
+  /** Idempotency key of the send; set on the assistant row. */
+  requestId?: string | null;
+}
+export async function insertMessage(a: NewMessage) {
+  return withTransaction(async () => {
+    const r = await one<{ chat_messages_id: string }>(
+      `INSERT INTO chat_messages (chat_master_id, role, content, ai_model_master_id, skill_master_id, content_blocks, status, request_id, created_by, created_on)
+       VALUES ($1::bigint,$2,$3,(SELECT ai_model_master_id FROM ai_model_master WHERE model_code=$4 AND is_deleted=false),$5::bigint,$6::jsonb,$7,$8::uuid,$9::bigint,now()) RETURNING chat_messages_id`,
+      [a.chatId, a.role, a.content, a.model ?? null, a.skillId ?? null, a.contentBlocks ? JSON.stringify(a.contentBlocks) : null, a.status ?? "complete", a.requestId ?? null, a.userId]);
+    const id = r!.chat_messages_id;
+    for (const f of a.attachments ?? []) {
+      await q(`INSERT INTO chat_attachments (chat_messages_id, file_name, mime_type, size_bytes, created_by, created_on) VALUES ($1::bigint,$2,$3,$4,$5::bigint,now())`, [id, f.name.slice(0, 300), f.mime.slice(0, 150), f.size, a.userId]);
+    }
+    await q(`UPDATE chat_master SET last_message_on=now(), modified_on=now(), modified_by=$2::bigint WHERE chat_master_id=$1::bigint`, [a.chatId, a.userId]);
+    return (await loadMessage(id))!;
+  });
+}
+
+/** The conversation as the model should see it: stored blocks for user turns, text for replies. */
+export async function listHistory(chatId: string): Promise<HistoryRow[]> {
+  const rows = await q<{ chat_messages_id: string; role: "user" | "assistant"; content: string; content_blocks: Block[] | null; status: string; skill_master_id: string | null }>(
+    `SELECT chat_messages_id, role, content, content_blocks, status, skill_master_id FROM chat_messages WHERE chat_master_id=$1::bigint AND is_deleted=false ORDER BY created_on, chat_messages_id`, [chatId]);
+  return rows.map((r) => ({ id: r.chat_messages_id, role: r.role, content: r.content, contentBlocks: r.content_blocks, status: r.status, skillId: r.skill_master_id }));
+}
+
+/** Soft-deletes a message and everything after it in the chat (edit); `inclusive: false` keeps the message itself (regenerate). */
+export async function deleteMessagesFrom(chatId: string, fromMessageId: string, by: string, inclusive = true) {
+  await q(`UPDATE chat_messages SET is_deleted=true, modified_by=$3::bigint, modified_on=now() WHERE chat_master_id=$1::bigint AND is_deleted=false
+           AND (created_on, chat_messages_id) ${inclusive ? ">=" : ">"} ((SELECT created_on FROM chat_messages WHERE chat_messages_id=$2::bigint), $2::bigint)`, [chatId, fromMessageId, by]);
+}
+
+/** A reply already produced for this idempotency key, if the caller owns it. */
+export async function findReplyByRequestId(requestId: string, userId: string) {
+  return one<{ chat_messages_id: string; chat_master_id: string; content: string; status: string; stop_reason: string | null }>(
+    `SELECT m.chat_messages_id, m.chat_master_id, m.content, m.status, m.stop_reason FROM chat_messages m JOIN chat_master c ON c.chat_master_id=m.chat_master_id
+     WHERE m.request_id=$1::uuid AND c.users_master_id=$2::bigint`, [requestId, userId]);
+}
+
+/** A skill the person may use: enabled, and on their own team (Founders may use every team's skills). */
+export async function loadSkillFor(skillId: string, type: UserType) {
+  return one<{ skill_master_id: string; prompt_template: string }>(
+    `SELECT s.skill_master_id, s.prompt_template FROM skill_master s JOIN user_type_master t ON t.user_type_master_id=s.user_type_master_id
+     WHERE s.skill_master_id=$1::bigint AND s.is_deleted=false AND s.is_enabled=true AND ($2='founder' OR t.type_code=$2)`, [skillId, type]);
 }
 
 // ---------- usage / credits ----------
@@ -154,18 +194,33 @@ export async function spendSnapshot(userId: string, type: UserType) {
   return { userUsd: Number(r!.user_usd), teamUsd: Number(r!.team_usd), companyUsd: Number(r!.company_usd), todayMessages: Number(r!.today_msgs) };
 }
 
-export async function recordUsage(a: { userId: string; type: UserType; model: string; messageId: string; prompt: string; response: string; inputTokens: number; outputTokens: number; cacheRead: number; costUsd: number; startedAt: Date; status: string }) {
-  const r = await one<{ ai_request_logs_id: string }>(`
-    INSERT INTO ai_request_logs (users_master_id, ai_model_master_id, user_type_master_id, chat_messages_id, request_payload, request_tokens, response_payload, response_tokens, cache_read_tokens, cost_usd, status, request_time, response_time, log_date, created_by, created_on)
-    VALUES ($1::bigint,(SELECT ai_model_master_id FROM ai_model_master WHERE model_code=$2 AND is_deleted=false),(SELECT user_type_master_id FROM user_type_master WHERE type_code=$3),$4::bigint,$5,$6,$7,$8,$9,$10,$11,$12,now(),current_date,$1::bigint,now()) RETURNING ai_request_logs_id`,
-    [a.userId, a.model, a.type, a.messageId, a.prompt.slice(0, 20000), a.inputTokens, a.response, a.outputTokens, a.cacheRead, a.costUsd, a.status, a.startedAt]);
-  const tokens = a.inputTokens + a.outputTokens;
-  // Quota + ledger (house-style bookkeeping; the authoritative spend is ai_request_logs).
-  const prev = await one<{ consumed_tokens: string }>(`UPDATE user_token_quota SET consumed_tokens=consumed_tokens+$2, consumed_usd=consumed_usd+$3, modified_on=now(), modified_by=$1::bigint WHERE users_master_id=$1::bigint AND is_deleted=false RETURNING consumed_tokens`, [a.userId, tokens, a.costUsd]);
-  const closing = Number(prev?.consumed_tokens ?? tokens);
-  await q(`INSERT INTO token_ledger (users_master_id, transaction_type, opening_balance, debit, credit, closing_balance, remarks, amount_usd, ai_request_logs_id, created_by, created_on)
-           VALUES ($1::bigint,'Debit',$2,$3,0,$4,$5,$6,$7::bigint,$1::bigint,now())`, [a.userId, closing - tokens, tokens, closing, `${a.model} reply`, a.costUsd, r!.ai_request_logs_id]);
-  await q(`UPDATE chat_messages SET request_tokens=$2, response_tokens=$3, cost_usd=$4 WHERE chat_messages_id=$1::bigint`, [a.messageId, a.inputTokens, a.outputTokens, a.costUsd]);
+export interface ReplyOutcome { messageId: string; content: string; status: "complete" | "stopped" | "truncated" | "error"; stopReason: string | null }
+export interface UsageRecord { userId: string; type: UserType; model: string; inputTokens: number; outputTokens: number; cacheRead: number; costUsd: number; startedAt: Date; status: string }
+
+/**
+ * Finishes a reply: saves its text and state and, when anything was generated,
+ * the usage, quota and ledger rows. One transaction, so a reply is never saved
+ * without its charge or charged without being saved.
+ * The prompt and reply text are not copied into ai_request_logs; chat_messages already holds them.
+ */
+export async function finishReply(reply: ReplyOutcome, usage: UsageRecord | null) {
+  await withTransaction(async () => {
+    await q(`UPDATE chat_messages SET content=$2, is_stopped=$3, status=$4, stop_reason=$5, modified_on=now() WHERE chat_messages_id=$1::bigint`,
+      [reply.messageId, reply.content, reply.status === "stopped" || reply.status === "error", reply.status, reply.stopReason]);
+    if (!usage) return;
+    const a = usage;
+    const r = await one<{ ai_request_logs_id: string }>(`
+      INSERT INTO ai_request_logs (users_master_id, ai_model_master_id, user_type_master_id, chat_messages_id, request_payload, request_tokens, response_payload, response_tokens, cache_read_tokens, cost_usd, status, request_time, response_time, log_date, created_by, created_on)
+      VALUES ($1::bigint,(SELECT ai_model_master_id FROM ai_model_master WHERE model_code=$2 AND is_deleted=false),(SELECT user_type_master_id FROM user_type_master WHERE type_code=$3),$4::bigint,'',$5,NULL,$6,$7,$8,$9,$10,now(),current_date,$1::bigint,now()) RETURNING ai_request_logs_id`,
+      [a.userId, a.model, a.type, reply.messageId, a.inputTokens, a.outputTokens, a.cacheRead, a.costUsd, a.status, a.startedAt]);
+    const tokens = a.inputTokens + a.outputTokens;
+    // Quota + ledger (house-style bookkeeping; the authoritative spend is ai_request_logs).
+    const prev = await one<{ consumed_tokens: string }>(`UPDATE user_token_quota SET consumed_tokens=consumed_tokens+$2, consumed_usd=consumed_usd+$3, modified_on=now(), modified_by=$1::bigint WHERE users_master_id=$1::bigint AND is_deleted=false RETURNING consumed_tokens`, [a.userId, tokens, a.costUsd]);
+    const closing = Number(prev?.consumed_tokens ?? tokens);
+    await q(`INSERT INTO token_ledger (users_master_id, transaction_type, opening_balance, debit, credit, closing_balance, remarks, amount_usd, ai_request_logs_id, created_by, created_on)
+             VALUES ($1::bigint,'Debit',$2,$3,0,$4,$5,$6,$7::bigint,$1::bigint,now())`, [a.userId, closing - tokens, tokens, closing, `${a.model} reply`, a.costUsd, r!.ai_request_logs_id]);
+    await q(`UPDATE chat_messages SET request_tokens=$2, response_tokens=$3, cost_usd=$4 WHERE chat_messages_id=$1::bigint`, [reply.messageId, a.inputTokens, a.outputTokens, a.costUsd]);
+  });
 }
 
 export async function audit(actor: string, action: string, targetType: string | null, targetId: string | null, details: unknown, ip: string | null, device: string | null) {

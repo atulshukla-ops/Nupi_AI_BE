@@ -78,7 +78,8 @@ interface State {
   postUserMessage: (m: { chatId: string; content: string; skillId?: string; attachments?: Message["attachments"] }) => Promise<Message>;
   replaceMessageId: (tempId: string, id: string) => void;
   updateMessage: (id: string, patch: Partial<Message>) => void;
-  deleteMessagesFrom: (chatId: string, messageId: string) => void;
+  /** `localOnly`: just drop them from the screen; the server removes them as part of the next send (edit / regenerate). */
+  deleteMessagesFrom: (chatId: string, messageId: string, localOnly?: boolean) => void;
   rateMessage: (id: string, rating: "up" | "down" | null) => void;
   touchChat: (id: string) => void;
   autoTitle: (chatId: string, firstMessage: string) => void;
@@ -253,13 +254,13 @@ export const useStore = create<State>()((set, get) => ({
   },
   replaceMessageId: (tempId, id) => set((s) => ({ messages: s.messages.map((m) => (m.id === tempId ? { ...m, id } : m)) })),
   updateMessage: (id, patch) => set((s) => ({ messages: s.messages.map((m) => (m.id === id ? { ...m, ...patch } : m)) })),
-  deleteMessagesFrom: (chatId, messageId) => {
+  deleteMessagesFrom: (chatId, messageId, localOnly) => {
     const list = get().messages.filter((m) => m.chatId === chatId);
     const idx = list.findIndex((m) => m.id === messageId);
     if (idx < 0) return;
     const drop = new Set(list.slice(idx).map((m) => m.id));
     set((s) => ({ messages: s.messages.filter((m) => !drop.has(m.id)) }));
-    if (!messageId.startsWith("tmp-")) api(`/api/chats/${chatId}/messages?from=${messageId}`, { method: "DELETE" }).catch(fail);
+    if (!localOnly && !messageId.startsWith("tmp-")) api(`/api/chats/${chatId}/messages?from=${messageId}`, { method: "DELETE" }).catch(fail);
   },
   rateMessage: (id, rating) => {
     set((s) => ({ messages: s.messages.map((m) => (m.id === id ? { ...m, rating } : m)) }));

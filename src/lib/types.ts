@@ -74,6 +74,9 @@ export interface Message {
   streaming?: boolean;
   /** True if the user pressed Stop before the reply finished. */
   stopped?: boolean;
+  /** Server state of a reply. "truncated" means it hit the length limit. */
+  status?: "streaming" | "complete" | "stopped" | "truncated" | "error" | "interrupted";
+  stopReason?: string | null;
   model?: ModelId;
 }
 

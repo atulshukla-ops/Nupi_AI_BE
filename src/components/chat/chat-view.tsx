@@ -103,27 +103,35 @@ export function ChatView({ chatId }: { chatId: string | null }) {
         target = await st.createChat(user.id, pendingModel);
         router.replace(`/chat/${target.id}`);
       }
+      // Edit: the server deletes the old message and saves the new one in a single step.
+      let replaceFrom: string | undefined;
       if (editing) {
-        st.deleteMessagesFrom(target.id, editing.id);
+        st.deleteMessagesFrom(target.id, editing.id, true);
+        replaceFrom = editing.id;
         setEditing(null);
       }
       setDraft(undefined);
       setArmed(null);
-      const userMsg = await st.postUserMessage({ chatId: target.id, content: text || `(${files.map((f) => f.name).join(", ")})`, attachments: files, skillId: skill?.id });
+      const userMsg = st.addMessage({ chatId: target.id, role: "user", content: text || `(${files.map((f) => f.name).join(", ")})`, attachments: files, skillId: skill?.id });
       st.autoTitle(target.id, text || files[0]?.name || "New chat");
       st.incrementDaily(user.id);
       stickRef.current = true;
-      streamReply(target.id, userMsg, skill);
+      streamReply(target.id, userMsg, { replaceFrom });
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Could not send");
     }
   }
 
-  function streamReply(targetChatId: string, userMsg: Message, skill?: Skill) {
+  /** Sends the user's own text; the server applies the skill template and builds the prompt. */
+  function streamReply(targetChatId: string, userMsg: Message, opts: { replaceFrom?: string; regenerate?: boolean } = {}) {
     const st = useStore.getState();
-    const prompt = skill ? skill.template.replace("{pasted text}", userMsg.content) : userMsg.content;
     const assistant = st.addMessage({ chatId: targetChatId, role: "assistant", content: "", streaming: true, model });
-    startStream({ chatId: targetChatId, userId: user.id, messageId: assistant.id, type: user.type, model, prompt, skillName: skill?.name, attachments: userMsg.attachments });
+    startStream({
+      chatId: targetChatId, userId: user.id, messageId: assistant.id, type: user.type, model,
+      userTempId: opts.regenerate ? undefined : userMsg.id,
+      content: userMsg.content, skillId: userMsg.skillId, attachments: userMsg.attachments,
+      replaceFrom: opts.replaceFrom, regenerate: opts.regenerate,
+    });
   }
 
   function regenerate() {
@@ -134,10 +142,9 @@ export function ChatView({ chatId }: { chatId: string | null }) {
     if (!prevUser) return;
     if (outOfCredit) { router.push("/paused"); return; }
     const st = useStore.getState();
-    st.deleteMessagesFrom(chat.id, last.id);
+    st.deleteMessagesFrom(chat.id, last.id, true);
     st.incrementDaily(user.id);
-    const skill = prevUser.skillId ? skills.find((s) => s.id === prevUser.skillId) : undefined;
-    streamReply(chat.id, prevUser, skill);
+    streamReply(chat.id, prevUser, { regenerate: true });
   }
 
   const lastUserId = [...messages].reverse().find((m) => m.role === "user")?.id;

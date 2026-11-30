@@ -4,7 +4,8 @@
  * DELETE                   soft-deletes the person and ends their sessions
  */
 import { requireAdmin, errorResponse, HttpError, requestMeta } from "@/lib/server/auth";
-import { q, one } from "@/lib/server/db";
+import { q, one, withTransaction } from "@/lib/server/db";
+import { adminUserAction, parseBody, parseId } from "@/lib/server/schemas";
 import { audit, listUsers, loadUserById, toUser, type UserRow } from "@/lib/server/repo";
 export const runtime = "nodejs";
 type Ctx = { params: Promise<{ id: string }> };
@@ -20,18 +21,20 @@ async function teamRemaining(userId: string) {
 
 export async function PATCH(req: Request, { params }: Ctx) {
   try {
-    const { id } = await params;
-    const b = (await req.json()) as { action: string; value?: unknown };
     const me = await requireAdmin();
+    const id = parseId((await params).id, "user");
+    const b = await parseBody(req, adminUserAction);
     const target = await loadUserById(id);
     if (!target || target.is_deleted) throw new HttpError(404, "User not found");
     const { ip, device } = await requestMeta();
     const t = toUser(target as UserRow);
     const stamp = `modified_by=${Number(me.id)}, modified_on=now()`;
 
+    // The change and its audit row are written together or not at all.
+    await withTransaction(async () => {
     switch (b.action) {
       case "approve": {
-        const credit = Math.max(0, Number(b.value ?? 0));
+        const credit = b.value;
         const remaining = await teamRemaining(id);
         if (credit > remaining + 1e-6) throw new HttpError(400, `Only $${remaining.toFixed(0)} of the team budget is left to assign`);
         await q(`UPDATE users_master SET approval_status='approved', approved_by=$2::bigint, approved_on=now(), ${stamp} WHERE users_master_id=$1::bigint`, [id, me.id]);
@@ -53,7 +56,7 @@ export async function PATCH(req: Request, { params }: Ctx) {
         await q(`UPDATE users_master SET credits_paused=$2, ${stamp} WHERE users_master_id=$1::bigint`, [id, !!b.value]);
         break;
       case "credit": {
-        const credit = Math.max(0, Number(b.value ?? 0));
+        const credit = b.value;
         const remaining = await teamRemaining(id);
         if (credit > remaining + 1e-6) throw new HttpError(400, `Only $${remaining.toFixed(0)} of the team budget is left to assign`);
         const prev = t.creditBudgetUsd;
@@ -71,9 +74,9 @@ export async function PATCH(req: Request, { params }: Ctx) {
         await q(`INSERT INTO user_role_mapping (users_master_id, role_master_id, created_by, created_on) SELECT $1::bigint, role_master_id, $3::bigint, now() FROM role_master WHERE role_name=$2 AND is_deleted=false`, [id, role, me.id]);
         break;
       }
-      default: throw new HttpError(400, "Unknown action");
     }
     await audit(me.id, `user.${b.action}`, "user", id, { value: b.value ?? null, email: t.email }, ip, device);
+    });
     return Response.json({ user: toUser((await loadUserById(id)) as UserRow), users: await listUsers() });
   } catch (e) { return errorResponse(e); }
 }
@@ -81,16 +84,18 @@ export async function PATCH(req: Request, { params }: Ctx) {
 export async function DELETE(_req: Request, { params }: Ctx) {
   try {
     const me = await requireAdmin();
-    const { id } = await params;
+    const id = parseId((await params).id, "user");
     const target = await loadUserById(id);
     if (!target) throw new HttpError(404, "User not found");
     const t = toUser(target as UserRow);
     if (t.isAdmin) throw new HttpError(400, "An admin cannot be deleted");
     const { ip, device } = await requestMeta();
-    await q(`UPDATE users_master SET is_deleted=true, is_active=false, modified_by=$2::bigint, modified_on=now() WHERE users_master_id=$1::bigint`, [id, me.id]);
-    await q(`UPDATE user_sessions SET revoked=true WHERE users_master_id=$1::bigint`, [id]);
-    await q(`UPDATE chat_master SET is_deleted=true WHERE users_master_id=$1::bigint`, [id]);
-    await audit(me.id, "user.delete", "user", id, { email: t.email }, ip, device);
+    await withTransaction(async () => {
+      await q(`UPDATE users_master SET is_deleted=true, is_active=false, modified_by=$2::bigint, modified_on=now() WHERE users_master_id=$1::bigint`, [id, me.id]);
+      await q(`UPDATE user_sessions SET revoked=true WHERE users_master_id=$1::bigint`, [id]);
+      await q(`UPDATE chat_master SET is_deleted=true WHERE users_master_id=$1::bigint`, [id]);
+      await audit(me.id, "user.delete", "user", id, { email: t.email }, ip, device);
+    });
     return Response.json({ users: await listUsers() });
   } catch (e) { return errorResponse(e); }
 }

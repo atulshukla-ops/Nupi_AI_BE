@@ -1,45 +1,62 @@
 /**
- * POST /api/chat — the model call. Everything that matters for cost and
- * access is decided here, on the server, from the database:
+ * POST /api/chat — one call that stores the user's turn and streams the reply.
+ * Everything that matters for cost, access and what the model sees is decided
+ * here, on the server, from the database:
  *   approved + switched on, credits not paused, personal credit, team budget,
- *   company credit, daily message cap, model allowed for the team.
+ *   company credit, daily message cap, model allowed for the team, the skill
+ *   template, and the conversation history.
  *
- * Body: { chatId, model, prompt, attachments?: ContentBlock[] }
- *   prompt      = the user's last turn with any skill template applied
- *   attachments = image / document / text blocks for that turn (bytes stay in the browser for now)
+ * Body (see `chatSend` in lib/server/schemas.ts):
+ *   { chatId, requestId, model, content, skillId?, attachments?, attachmentBlocks?, replaceFrom?, regenerate? }
+ *   content          = the user's own text; the skill template is applied here, never in the browser
+ *   requestId        = idempotency key; the same id sent twice yields one reply and one charge
+ *   replaceFrom      = edit: soft-delete that message and everything after it, then send
+ *   regenerate       = answer the last user message again
+ *   attachmentBlocks = file content for this turn (bytes stay in the browser until Phase 3)
  *
- * Streams NDJSON: {t:"start",messageId} · {t:"text",text} · {t:"done",usage} · {t:"error",message,code}
+ * Streams NDJSON: {t:"start",messageId,userMessageId} · {t:"text",text} · {t:"done",usage,status,stopReason} · {t:"error",message,code}
  */
 import Anthropic from "@anthropic-ai/sdk";
 import { anthropic } from "@/lib/server/anthropic";
 import { requireApproved, errorResponse, HttpError } from "@/lib/server/auth";
-import { q, one } from "@/lib/server/db";
-import { companySettings, insertMessage, listMessages, loadChat, recordUsage, spendSnapshot } from "@/lib/server/repo";
+import { q, one, withTransaction } from "@/lib/server/db";
+import { companySettings, deleteMessagesFrom, findReplyByRequestId, finishReply, insertMessage, listHistory, loadChat, loadSkillFor, spendSnapshot } from "@/lib/server/repo";
+import { chatSend, parseBody } from "@/lib/server/schemas";
+import { buildUserBlocks, replyStatus, retainableBlocks, toMessages, type Block } from "@/lib/server/chat/prompt";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
 
-interface Body { chatId: string; model: string; prompt: string; attachments?: Anthropic.ContentBlockParam[] }
-const ALLOWED_BLOCKS = new Set(["text", "image", "document"]);
+const NDJSON = { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no" };
+const enc = new TextEncoder();
+const line = (o: unknown) => enc.encode(JSON.stringify(o) + "\n");
 
 export async function POST(req: Request) {
-  let me, body: Body;
   try {
-    me = await requireApproved();
-    body = (await req.json()) as Body;
-  } catch (e) { return errorResponse(e); }
+    const me = await requireApproved();
+    const body = await parseBody(req, chatSend);
 
-  const enc = new TextEncoder();
-  const line = (o: unknown) => enc.encode(JSON.stringify(o) + "\n");
+    // ---- a retried send returns the reply it already produced ----
+    const prior = await findReplyByRequestId(body.requestId, me.id);
+    if (prior) {
+      if (prior.chat_master_id !== body.chatId) throw new HttpError(409, "That request id was already used", "duplicate");
+      if (prior.status === "streaming") throw new HttpError(409, "That message is still being answered", "in-progress");
+      return new Response(new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(line({ t: "start", messageId: prior.chat_messages_id }));
+          if (prior.content) c.enqueue(line({ t: "text", text: prior.content }));
+          c.enqueue(line({ t: "done", status: prior.status, stopReason: prior.stop_reason }));
+          c.close();
+        },
+      }), { headers: NDJSON });
+    }
 
-  try {
     const chat = await loadChat(body.chatId, me.id);
     if (!chat) throw new HttpError(404, "Chat not found");
     const model = await one<{ model_code: string; founder_only: boolean; input_price_per_1m: string; output_price_per_1m: string }>(
       `SELECT model_code, founder_only, input_price_per_1m, output_price_per_1m FROM ai_model_master WHERE model_code=$1 AND is_deleted=false AND is_active=true`, [body.model]);
     if (!model) throw new HttpError(400, "Unknown model");
     if (model.founder_only && me.type !== "founder") throw new HttpError(403, "That model is not available for your team");
-    if (body.attachments?.some((b) => !ALLOWED_BLOCKS.has(b.type))) throw new HttpError(400, "Unsupported attachment");
 
     // ---- caps, all from the database ----
     const [company, snap, team] = await Promise.all([
@@ -51,30 +68,58 @@ export async function POST(req: Request) {
     if (me.creditBudgetUsd > 0 && snap.userUsd >= me.creditBudgetUsd) throw new HttpError(402, `You have used your $${me.creditBudgetUsd} credit for this month. Ask an admin for more.`, "user-credit");
     if (Number(team?.monthly_budget_usd ?? 0) > 0 && snap.teamUsd >= Number(team!.monthly_budget_usd)) throw new HttpError(402, "Your team's monthly budget is used up. Ask an admin to reallocate.", "team-budget");
     if (snap.companyUsd >= company.monthlyCreditUsd) throw new HttpError(402, "The company's monthly credit is used up.", "company-credit");
-    if (snap.todayMessages > company.dailyMessageCap) throw new HttpError(429, `You've reached today's limit of ${company.dailyMessageCap} messages. It resets at midnight.`, "daily-cap");
+    // A new send adds one user message today; a regenerate does not.
+    if (snap.todayMessages + (body.regenerate ? 0 : 1) > company.dailyMessageCap) throw new HttpError(429, `You've reached today's limit of ${company.dailyMessageCap} messages. It resets at midnight.`, "daily-cap");
 
-    // ---- conversation from the database ----
-    const history = (await listMessages(chat.id)).filter((m) => !(m.role === "assistant" && !m.content.trim()));
-    const lastUser = [...history].reverse().find((m) => m.role === "user");
-    if (!lastUser) throw new HttpError(400, "Nothing to reply to");
-    const messages: Anthropic.MessageParam[] = history.map((m) => {
-      if (m.id !== lastUser.id) return { role: m.role, content: m.content || "(empty)" };
-      const blocks: Anthropic.ContentBlockParam[] = [...(body.attachments ?? []), { type: "text", text: body.prompt || m.content || "(see attachment)" }];
-      return { role: "user", content: blocks.length === 1 ? body.prompt : blocks };
-    });
-    // Merge consecutive same-role turns (edits/regenerates can leave two user turns in a row).
-    const merged: Anthropic.MessageParam[] = [];
-    for (const m of messages) {
-      const prev = merged[merged.length - 1];
-      if (prev && prev.role === m.role) {
-        const a = Array.isArray(prev.content) ? prev.content : [{ type: "text" as const, text: prev.content }];
-        const b = Array.isArray(m.content) ? m.content : [{ type: "text" as const, text: m.content }];
-        prev.content = [...a, ...b];
-      } else merged.push({ ...m });
+    // ---- the user's turn, built and stored on the server ----
+    const fileBlocks = body.attachmentBlocks as Block[];
+    let turn: { userMessageId: string; blocks: Block[]; assistantId: string };
+    try {
+      turn = await withTransaction(async () => {
+        let userMessageId: string, blocks: Block[];
+        if (body.regenerate) {
+          const last = (await listHistory(chat.id)).findLast((m) => m.role === "user");
+          if (!last) throw new HttpError(400, "Nothing to reply to");
+          await deleteMessagesFrom(chat.id, last.id, me.id, false);
+          let stored = last.contentBlocks;
+          if (!stored?.length) {
+            // A message saved before blocks were stored: rebuild it once from its text and skill.
+            const skill = last.skillId ? await loadSkillFor(last.skillId, me.type) : null;
+            stored = buildUserBlocks({ text: last.content, template: skill?.prompt_template });
+            await q(`UPDATE chat_messages SET content_blocks=$2::jsonb WHERE chat_messages_id=$1::bigint`, [last.id, JSON.stringify(stored)]);
+          }
+          // The prompt text is always the last stored block; fresh file content replaces the stored stand-ins.
+          blocks = fileBlocks.length ? [...fileBlocks, stored[stored.length - 1]] : stored;
+          userMessageId = last.id;
+        } else {
+          if (!body.content.trim() && !fileBlocks.length) throw new HttpError(400, "Nothing to send");
+          if (body.replaceFrom) {
+            const own = await one(`SELECT 1 FROM chat_messages WHERE chat_messages_id=$1::bigint AND chat_master_id=$2::bigint`, [body.replaceFrom, chat.id]);
+            if (!own) throw new HttpError(404, "Message not found");
+            await deleteMessagesFrom(chat.id, body.replaceFrom, me.id);
+          }
+          let template: string | null = null;
+          if (body.skillId) {
+            const skill = await loadSkillFor(body.skillId, me.type);
+            if (!skill) throw new HttpError(400, "That skill is not available for your team");
+            template = skill.prompt_template;
+          }
+          blocks = buildUserBlocks({ text: body.content, template, attachmentBlocks: fileBlocks });
+          const saved = await insertMessage({ chatId: chat.id, userId: me.id, role: "user", content: body.content, skillId: body.skillId ?? null, attachments: body.attachments, contentBlocks: retainableBlocks(blocks) });
+          userMessageId = saved.id;
+        }
+        const assistant = await insertMessage({ chatId: chat.id, userId: me.id, role: "assistant", content: "", model: model.model_code, status: "streaming", requestId: body.requestId });
+        return { userMessageId, blocks, assistantId: assistant.id };
+      });
+    } catch (e) {
+      // Two identical sends raced; the unique request id let only one through.
+      if ((e as { code?: string })?.code === "23505") throw new HttpError(409, "That message is already being answered", "in-progress");
+      throw e;
     }
 
+    // ---- conversation from the database, exactly as stored ----
+    const messages = toMessages(await listHistory(chat.id), { id: turn.userMessageId, blocks: turn.blocks });
     const system = [team?.system_prompt ?? "", me.personalInstructions?.trim() ? `PERSONAL PREFERENCES OF THIS USER\n${me.personalInstructions.trim()}` : ""].filter(Boolean).join("\n\n");
-    const assistant = await insertMessage({ chatId: chat.id, userId: me.id, role: "assistant", content: "", model: model.model_code });
     const startedAt = new Date();
     const inPrice = Number(model.input_price_per_1m), outPrice = Number(model.output_price_per_1m);
 
@@ -82,12 +127,14 @@ export async function POST(req: Request) {
       async start(controller) {
         let acc = "";
         let usage: { input: number; output: number; cacheRead: number } | null = null;
+        let stopReason: string | null = null;
         let errorMsg: string | null = null;
-        controller.enqueue(line({ t: "start", messageId: assistant.id }));
+        const send = (o: unknown) => { try { controller.enqueue(line(o)); } catch { /* the browser went away */ } };
+        send({ t: "start", messageId: turn.assistantId, userMessageId: turn.userMessageId });
         try {
           const client = anthropic();
-          const common = { model: model.model_code, max_tokens: 16000, system: system || undefined, messages: merged };
-          const onText = (text: string) => { acc += text; controller.enqueue(line({ t: "text", text })); };
+          const common = { model: model.model_code, max_tokens: 16000, system: system || undefined, messages };
+          const onText = (text: string) => { acc += text; send({ t: "text", text }); };
           let final: Anthropic.Message | Anthropic.Beta.BetaMessage;
           if (model.model_code === "claude-haiku-5-5") {
             const s = client.messages.stream(common);
@@ -100,28 +147,33 @@ export async function POST(req: Request) {
             s.on("text", onText);
             final = await s.finalMessage();
           }
-          if (final.stop_reason === "refusal") { const t = "\n\n_I can't help with that request._"; acc += t; controller.enqueue(line({ t: "text", text: t })); }
+          stopReason = final.stop_reason;
+          if (final.stop_reason === "refusal") onText("\n\n_I can't help with that request._");
           usage = { input: final.usage.input_tokens, output: final.usage.output_tokens, cacheRead: final.usage.cache_read_input_tokens ?? 0 };
         } catch (err) {
           if (!req.signal.aborted) errorMsg = describe(err);
         }
         const stopped = req.signal.aborted;
+        const status = replyStatus({ stopped, errored: !!errorMsg, stopReason });
         // Partial replies still cost tokens: estimate when the provider could not report.
-        const est = usage ?? { input: Math.ceil((system.length + JSON.stringify(merged).length) / 4), output: Math.ceil(acc.length / 4), cacheRead: 0 };
+        const est = usage ?? { input: Math.ceil((system.length + JSON.stringify(messages).length) / 4), output: Math.ceil(acc.length / 4), cacheRead: 0 };
         const costUsd = (est.input * inPrice + est.output * outPrice) / 1_000_000;
         const content = errorMsg && !acc ? `> ⚠️ ${errorMsg}` : errorMsg ? `${acc}\n\n> ⚠️ ${errorMsg}` : acc;
+        const charged = !!(acc || usage);
         try {
-          await q(`UPDATE chat_messages SET content=$2, is_stopped=$3, modified_on=now() WHERE chat_messages_id=$1::bigint`, [assistant.id, content, stopped || !!errorMsg]);
-          if (acc || usage) await recordUsage({ userId: me.id, type: me.type, model: model.model_code, messageId: assistant.id, prompt: body.prompt, response: acc, inputTokens: est.input, outputTokens: est.output, cacheRead: est.cacheRead, costUsd, startedAt, status: stopped ? "stopped" : errorMsg ? "error" : usage ? "ok" : "estimated" });
-        } catch (e) { console.error("usage write failed", e); }
+          await finishReply(
+            { messageId: turn.assistantId, content, status, stopReason },
+            charged ? { userId: me.id, type: me.type, model: model.model_code, inputTokens: est.input, outputTokens: est.output, cacheRead: est.cacheRead, costUsd, startedAt, status: stopped ? "stopped" : errorMsg ? "error" : usage ? "ok" : "estimated" } : null,
+          );
+        } catch (e) { console.error("saving the reply failed", e); }
         if (!stopped) {
-          if (errorMsg) controller.enqueue(line({ t: "error", message: errorMsg }));
-          controller.enqueue(line({ t: "done", usage: { ...est, costUsd, model: model.model_code } }));
+          if (errorMsg) send({ t: "error", message: errorMsg });
+          send({ t: "done", usage: { ...est, costUsd: charged ? costUsd : 0, model: model.model_code }, status, stopReason });
         }
         try { controller.close(); } catch {}
       },
     });
-    return new Response(stream, { headers: { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no" } });
+    return new Response(stream, { headers: NDJSON });
   } catch (e) { return errorResponse(e); }
 }
 
