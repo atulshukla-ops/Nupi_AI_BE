@@ -51,7 +51,7 @@ The browser never calls this service directly. It calls `/api/...` on the fronte
 | Health | `GET /api/health` |
 | Sign-in and account | `POST /api/auth/google`, `GET/POST /api/auth/dev`, `POST /api/auth/details`, `POST /api/auth/logout`, `POST /api/auth/logout-all`, `GET/PATCH /api/me`, `GET /api/bootstrap` |
 | Chats | `POST /api/chats`, `PATCH/DELETE /api/chats/{id}`, `DELETE /api/chats/{id}/messages?from=`, `PATCH /api/messages/{id}` |
-| Sending a message | `POST /api/chat` (streams NDJSON) |
+| Sending a message | `POST /api/chat` (streams NDJSON), `POST /api/chat/stop`, `GET /api/messages/{id}` |
 | Files | `GET/POST /api/files`, `DELETE /api/files/{id}` |
 | Admin | `GET /api/admin/models`, `PATCH /api/admin/models/{code}`, `GET /api/admin/users`, `PATCH/DELETE /api/admin/users/{id}`, `PATCH /api/admin/settings`, `PATCH /api/admin/types/{type}`, `POST /api/admin/skills`, `PATCH/DELETE /api/admin/skills/{id}` |
 
@@ -77,6 +77,29 @@ Cost is computed in `src/server/billing/pricing.ts` from the usage the API repor
 
 A team prompt edit stores the previous and new text in `admin_audit_log.details`, which is the prompt history.
 
+### Replies survive a dropped connection
+
+A reply does not depend on the browser staying connected. While it is written, its text is saved to `chat_messages` every three seconds (`heartbeat_on` is refreshed each time). Closing the tab, losing the network or the frontend restarting does not stop it; only `POST /api/chat/stop` does. When the browser comes back it reads the message with `GET /api/messages/{id}` until its status is no longer `streaming`.
+
+If this service itself stops mid-reply, the worker closes the reply within about two minutes: the saved text is kept, the reply is marked `interrupted` and charged as an estimate.
+
+When deploying, send `SIGTERM` and give the process up to two minutes to finish replies in progress before killing it. Any reverse proxy in front must not buffer responses and must allow five-minute requests.
+
+### Limits and protection
+
+| Protection | Rule |
+| --- | --- |
+| Sign-in attempts | 10 per minute per client address |
+| Messages | 20 per minute per person, on top of the daily cap and budgets |
+| File uploads | 30 per hour per person |
+| Replies in progress | 2 per person; `MAX_CONCURRENT_GENERATIONS` (default 8) across everyone, the rest wait up to 20 seconds |
+| Model errors | 429 and 5xx from Claude are retried up to 4 times with backoff |
+| Cross-site requests | A request whose `Origin` is not in `ALLOWED_ORIGINS` is refused |
+| Client address | Taken from the entry our own proxy wrote in `X-Forwarded-For` (`TRUSTED_PROXY_HOPS`), never from what the client sent |
+| Database TLS | `DATABASE_CA_CERT` or `sslmode=verify-full` verifies the server; plain `sslmode=require` logs a warning in production |
+
+The counters and the Stop registry live in this process's memory. That is correct while one web process serves the API. Before running several, move them to a shared store and route Stop to the process that is writing the reply.
+
 ### Budgets
 
 Money is checked at three levels before every reply: the person's monthly credit, the team's monthly budget and the company credit, plus a daily message cap and a limit of two replies in progress per person. The rules are in `src/server/billing/budget.ts`.
@@ -91,7 +114,7 @@ Also set a spend limit on the Anthropic workspace in the Console, a little above
 
 ## Database
 
-Everything lives in schema `nupi_ai`. `0001_base_from_cto.sql` is the CTO's base (roles, screens, users, models, quota, request logs, ledger). Later migrations only add to it: teams, skills, chats, messages, attachments, sessions, settings and the audit log (`0002`), stored content blocks and reply state (`0003`), cache prices and per-chat prompt snapshots (`0004`), file storage columns (`0005`), budget reservations and the unlimited flags (`0006`). The migration script refuses `DROP`, `TRUNCATE`, `DELETE FROM` and anything outside `nupi_ai`.
+Everything lives in schema `nupi_ai`. `0001_base_from_cto.sql` is the CTO's base (roles, screens, users, models, quota, request logs, ledger). Later migrations only add to it: teams, skills, chats, messages, attachments, sessions, settings and the audit log (`0002`), stored content blocks and reply state (`0003`), cache prices and per-chat prompt snapshots (`0004`), file storage columns (`0005`), budget reservations and the unlimited flags (`0006`), the reply heartbeat (`0007`). The migration script refuses `DROP`, `TRUNCATE`, `DELETE FROM` and anything outside `nupi_ai`.
 
 Roles: `Admin` (founders only, assigns roles), `SubAdmin` (everything an admin does except roles), `Member`. Every admin action is written to `admin_audit_log`.
 
@@ -100,5 +123,5 @@ Roles: `Admin` (founders only, assigns roles), `SubAdmin` (everything an admin d
 ```bash
 pnpm typecheck   # tsc --noEmit
 pnpm lint
-pnpm test        # unit tests: prompt building, pricing, budgets, file detection
+pnpm test        # unit tests: prompt building, pricing, budgets, limits, file detection
 ```

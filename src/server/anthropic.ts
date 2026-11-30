@@ -11,6 +11,8 @@ export function anthropic(): Anthropic {
   const workspace = process.env.ANTHROPIC_WORKSPACE_ID?.trim();
   client = new Anthropic({
     apiKey,
+    // 429 and 5xx are retried with backoff, honouring retry-after, before the person sees an error.
+    maxRetries: 4,
     defaultHeaders: workspace ? { "anthropic-workspace-id": workspace } : undefined,
   });
   return client;

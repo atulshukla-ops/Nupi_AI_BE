@@ -8,6 +8,7 @@
 import { requireApproved, errorResponse, HttpError } from "@/server/auth";
 import { listLibrary, saveUpload } from "@/server/files/service";
 import { MAX_FILE_BYTES } from "@/server/files/detect";
+import { rateLimit } from "@/server/guard";
 export const runtime = "nodejs";
 
 export async function GET() {
@@ -20,6 +21,7 @@ export async function GET() {
 export async function POST(req: Request) {
   try {
     const me = await requireApproved();
+    rateLimit("upload", me.id);
     // Refuse an oversized body before reading it (multipart adds a little on top of the file itself).
     const declared = Number(req.headers.get("content-length") ?? 0);
     if (declared > MAX_FILE_BYTES + 1024 * 1024) throw new HttpError(413, `Files can be up to ${MAX_FILE_BYTES / 1024 / 1024} MB`);

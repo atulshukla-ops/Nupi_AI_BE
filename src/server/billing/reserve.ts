@@ -117,14 +117,20 @@ export async function settle(messageId: string, s: Settlement | null) {
 
 /**
  * Closes reservations whose request never finished (the server stopped mid-reply).
- * The model was sent the prompt, so the input is charged at the uncached price
- * and marked 'estimated'; the reply itself is marked interrupted. Returns how many were closed.
+ * The model was sent the prompt and wrote whatever text was saved before the
+ * stop, so both are charged at list price and marked 'estimated'; the reply
+ * keeps its saved text and is marked interrupted. Returns how many were closed.
  */
 export async function reapExpired(userId?: string): Promise<number> {
   const rows = await q<{ chat_messages_id: string | null }>(`
-    UPDATE ai_request_logs l SET status='estimated', response_tokens=0, response_time=now(), expires_on=NULL, modified_on=now(),
-           cost_usd = l.request_tokens * COALESCE((SELECT m.input_price_per_1m FROM ai_model_master m WHERE m.ai_model_master_id=l.ai_model_master_id),0) / 1000000
-    WHERE l.status='reserved' AND l.expires_on < now() ${userId ? "AND l.users_master_id=$1::bigint" : ""} RETURNING l.chat_messages_id`, userId ? [userId] : []);
+    UPDATE ai_request_logs l SET status='estimated', response_time=now(), expires_on=NULL, modified_on=now(),
+           response_tokens = x.out_tokens,
+           cost_usd = (l.request_tokens * x.in_price + x.out_tokens * x.out_price) / 1000000
+    FROM (SELECT r.ai_request_logs_id AS id, COALESCE(p.input_price_per_1m,0) AS in_price, COALESCE(p.output_price_per_1m,0) AS out_price,
+                 ceil(length(COALESCE(cm.content,'')) / 4.0)::int AS out_tokens
+          FROM ai_request_logs r LEFT JOIN ai_model_master p ON p.ai_model_master_id=r.ai_model_master_id LEFT JOIN chat_messages cm ON cm.chat_messages_id=r.chat_messages_id
+          WHERE r.status='reserved') x
+    WHERE l.ai_request_logs_id = x.id AND l.status='reserved' AND l.expires_on < now() ${userId ? "AND l.users_master_id=$1::bigint" : ""} RETURNING l.chat_messages_id`, userId ? [userId] : []);
   const ids = rows.map((r) => r.chat_messages_id).filter((x): x is string => !!x);
   if (ids.length) await q(`UPDATE chat_messages SET status='interrupted', is_stopped=true, modified_on=now() WHERE chat_messages_id = ANY($1::bigint[]) AND status='streaming'`, [ids]);
   return rows.length;

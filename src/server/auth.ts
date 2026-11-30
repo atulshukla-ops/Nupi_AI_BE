@@ -3,6 +3,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { cookies, headers } from "next/headers";
 import { q, one } from "./db";
 import { loadUserById, type UserRow, toUser } from "./repo";
+import { HttpError } from "./errors";
+import { assertTrustedOrigin, requestIp } from "./guard";
 import type { User } from "@/shared/types";
 
 export const COOKIE = "nupi_session";
@@ -13,7 +15,8 @@ const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 export async function requestMeta() {
   const h = await headers();
   return {
-    ip: (h.get("x-forwarded-for") ?? h.get("x-real-ip") ?? "").split(",")[0].trim().slice(0, 100) || null,
+    // The address our own proxy recorded, never a value the client can put in a header.
+    ip: await requestIp(),
     device: (h.get("user-agent") ?? "").slice(0, 100) || null,
   };
 }
@@ -59,9 +62,10 @@ export async function currentUser(): Promise<User | null> {
   return toUser(row as UserRow);
 }
 
-export class HttpError extends Error { constructor(public status: number, message: string, public code?: string) { super(message); } }
+export { HttpError };
 
 export async function requireUser(): Promise<User> {
+  await assertTrustedOrigin();
   const u = await currentUser();
   if (!u) throw new HttpError(401, "Not signed in", "unauthenticated");
   return u;
@@ -87,7 +91,7 @@ export async function requireFullAdmin(): Promise<User> {
 }
 
 export function errorResponse(e: unknown) {
-  if (e instanceof HttpError) return Response.json({ message: e.message, code: e.code }, { status: e.status });
+  if (e instanceof HttpError) return Response.json({ message: e.message, code: e.code }, { status: e.status, headers: e.headers });
   console.error(e);
   return Response.json({ message: e instanceof Error ? e.message : "Server error" }, { status: 500 });
 }

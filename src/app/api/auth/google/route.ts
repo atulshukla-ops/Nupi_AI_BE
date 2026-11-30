@@ -3,9 +3,11 @@ import { verifyGoogleAccessToken, verifyGoogleIdToken } from "@/server/google";
 import { signIn } from "@/server/signin";
 import { errorResponse } from "@/server/auth";
 import { googleSignIn, parseBody } from "@/server/schemas";
+import { rateLimit, requestIp } from "@/server/guard";
 export const runtime = "nodejs";
 export async function POST(req: Request) {
   try {
+    rateLimit("signIn", (await requestIp()) ?? "unknown");
     const { accessToken, credential, type } = await parseBody(req, googleSignIn);
     let g;
     try {

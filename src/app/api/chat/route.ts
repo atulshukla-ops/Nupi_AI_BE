@@ -6,6 +6,11 @@
  *   company credit, daily message cap, model allowed for the team, the skill
  *   template, and the conversation history.
  *
+ * The reply does not depend on the browser staying connected. Its text is
+ * saved every few seconds while it is written, and closing the tab or losing
+ * the network does not stop it; only POST /api/chat/stop does. The browser
+ * reads the finished reply from GET /api/messages/{id} when it comes back.
+ *
  * Money is held before the model is called (a reservation) and replaced by the
  * real cost when the reply ends, so parallel requests cannot overshoot a budget.
  *
@@ -27,6 +32,7 @@ import { chatPromptSnapshot, companySettings, deleteMessagesFrom, findReplyByReq
 import { checkAndEstimate, holdReservation } from "@/server/billing/reserve";
 import { attemptsFromApi, costUsd as costOf, estimatedUsage, priceAttempts, pricesFromRow, promptTokens, type Prices, type TokenUsage } from "@/server/billing/pricing";
 import { chatSend, parseBody } from "@/server/schemas";
+import { generationSlot, rateLimit, trackGeneration, untrackGeneration } from "@/server/guard";
 import { buildUserBlocks, fileRefIds, replyStatus, toMessages } from "@/server/chat/prompt";
 import { attachFiles, resolveFileBlocks } from "@/server/files/service";
 
@@ -38,9 +44,12 @@ const enc = new TextEncoder();
 const line = (o: unknown) => enc.encode(JSON.stringify(o) + "\n");
 
 export async function POST(req: Request) {
+  // A slot among the replies being written at once. Freed when this reply ends, or at once if the request is refused first.
+  let release: (() => void) | null = null;
   try {
     const me = await requireApproved();
     const body = await parseBody(req, chatSend);
+    rateLimit("chat", me.id);
 
     // ---- a retried send returns the reply it already produced ----
     const prior = await findReplyByRequestId(body.requestId, me.id);
@@ -57,6 +66,7 @@ export async function POST(req: Request) {
       }), { headers: NDJSON });
     }
 
+    release = await generationSlot();
     const chat = await loadChat(body.chatId, me.id);
     if (!chat) throw new HttpError(404, "Chat not found");
     const model = await one<{ model_code: string; founder_only: boolean; input_price_per_1m: string; output_price_per_1m: string; cache_read_price_per_1m: string; cache_write_5m_price_per_1m: string; cache_write_1h_price_per_1m: string; long_prompt_threshold: number | null; long_prompt_multiplier: string }>(
@@ -129,9 +139,24 @@ export async function POST(req: Request) {
     if (snap0.instructions.trim()) system.push({ type: "text", text: `PERSONAL PREFERENCES OF THIS USER\n${snap0.instructions.trim()}` });
     const systemChars = system.reduce((n, b) => n + b.text.length, 0);
 
+    // From here the reply owns the slot; the catch below must not free it a second time.
+    const done = release; release = null;
+    // Only an explicit Stop ends the reply early. The browser disconnecting does not.
+    const abort = new AbortController();
+    trackGeneration(turn.assistantId, me.id, abort);
+
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
         let acc = "";
+        // Save what has been written so far every few seconds, and keep the budget reservation alive while we do.
+        let saved = "", saving: Promise<unknown> = Promise.resolve();
+        const beat = setInterval(() => {
+          saving = saving.then(async () => {
+            if (acc !== saved) { const text = acc; await q(`UPDATE chat_messages SET content=$2, heartbeat_on=now() WHERE chat_messages_id=$1::bigint AND status='streaming'`, [turn.assistantId, text]); saved = text; }
+            else await q(`UPDATE chat_messages SET heartbeat_on=now() WHERE chat_messages_id=$1::bigint AND status='streaming'`, [turn.assistantId]);
+            await q(`UPDATE ai_request_logs SET expires_on=now() + interval '2 minutes' WHERE chat_messages_id=$1::bigint AND status='reserved'`, [turn.assistantId]);
+          }).catch((e) => console.error("saving the partial reply failed", e));
+        }, 3_000);
         let usage: TokenUsage | null = null;
         let realCost = 0;
         let servedModel: string | null = null;
@@ -150,12 +175,12 @@ export async function POST(req: Request) {
           let final: Anthropic.Message | Anthropic.Beta.BetaMessage;
           if (model.model_code === "claude-haiku-5-5") {
             const s = client.messages.stream(common);
-            req.signal.addEventListener("abort", () => s.abort(), { once: true });
+            abort.signal.addEventListener("abort", () => s.abort(), { once: true });
             s.on("text", onText);
             final = await s.finalMessage();
           } else {
             const s = client.beta.messages.stream({ ...common, betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" });
-            req.signal.addEventListener("abort", () => s.abort(), { once: true });
+            abort.signal.addEventListener("abort", () => s.abort(), { once: true });
             s.on("text", onText);
             final = await s.finalMessage();
           }
@@ -166,9 +191,11 @@ export async function POST(req: Request) {
           usage = billed.usage; realCost = billed.costUsd; servedModel = final.model; unpriced = billed.unpriced.length > 0;
           if (unpriced) console.error("no price row for model(s)", billed.unpriced, "- billed at the requested model's prices");
         } catch (err) {
-          if (!req.signal.aborted) errorMsg = describe(err);
+          if (!abort.signal.aborted) errorMsg = describe(err);
         }
-        const stopped = req.signal.aborted;
+        clearInterval(beat);
+        await saving;
+        const stopped = abort.signal.aborted;
         const status = replyStatus({ stopped, errored: !!errorMsg, stopReason });
         // Partial replies still cost tokens: estimate when the provider could not report.
         const est = usage ?? estimatedUsage(systemChars + JSON.stringify(messages).length, acc.length);
@@ -181,7 +208,9 @@ export async function POST(req: Request) {
             charged ? { userId: me.id, model: model.model_code, servedModel, usage: est, costUsd, status: stopped ? "stopped" : errorMsg ? "error" : usage && !unpriced ? "ok" : "estimated" } : null,
           );
         } catch (e) { console.error("saving the reply failed", e); }
-        if (!stopped) {
+        untrackGeneration(turn.assistantId);
+        done();
+        {
           if (errorMsg) send({ t: "error", message: errorMsg });
           send({ t: "done", usage: { input: promptTokens(est), output: est.output, cacheRead: est.cacheRead, costUsd: charged ? costUsd : 0, model: model.model_code }, status, stopReason });
         }
@@ -189,7 +218,7 @@ export async function POST(req: Request) {
       },
     });
     return new Response(stream, { headers: NDJSON });
-  } catch (e) { return errorResponse(e); }
+  } catch (e) { release?.(); return errorResponse(e); }
 }
 
 /** Prices of every model, by model code (a fallback can be answered by any of them). */

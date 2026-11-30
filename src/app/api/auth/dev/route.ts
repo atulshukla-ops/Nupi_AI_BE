@@ -10,6 +10,7 @@ import { signIn } from "@/server/signin";
 import { errorResponse } from "@/server/auth";
 import { q } from "@/server/db";
 import { devSignIn, parseBody } from "@/server/schemas";
+import { rateLimit, requestIp } from "@/server/guard";
 export const runtime = "nodejs";
 const enabled = () => process.env.ALLOW_DEV_SIGNIN === "1" && process.env.NEXT_PUBLIC_GOOGLE_SIGNIN === "off" && process.env.NODE_ENV !== "production";
 /** GET — people available in the test picker. */
@@ -26,6 +27,7 @@ export async function GET() {
 export async function POST(req: Request) {
   if (!enabled()) return Response.json({ message: "Test sign-in is disabled" }, { status: 404 });
   try {
+    rateLimit("signIn", (await requestIp()) ?? "unknown");
     const { email, name, type } = await parseBody(req, devSignIn);
     const r = await signIn({ email: email.toLowerCase(), name: name ?? "" }, type ?? null);
     return Response.json(r);

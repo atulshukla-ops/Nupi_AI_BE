@@ -5,10 +5,12 @@ import "server-only";
  * data into a database write or a model call.
  */
 import { z } from "zod";
-import { HttpError } from "./auth";
+import { HttpError } from "./errors";
+import { assertTrustedOrigin } from "./guard";
 
 /** Parses the JSON body or throws a 400 that names the first bad field. */
 export async function parseBody<T extends z.ZodType>(req: Request, schema: T): Promise<z.infer<T>> {
+  await assertTrustedOrigin();
   let raw: unknown;
   try { raw = await req.json(); } catch { throw new HttpError(400, "The request body is not valid JSON", "bad-request"); }
   const r = schema.safeParse(raw);
@@ -49,6 +51,7 @@ export const chatSend = z.strictObject({
 
 export const chatCreate = z.strictObject({ model: modelCode });
 export const chatPatch = z.strictObject({ title: z.string().min(1).max(300).optional(), pinned: z.boolean().optional(), model: modelCode.optional() });
+export const chatStop = z.strictObject({ messageId: id });
 export const messagePatch = z.strictObject({ rating: z.enum(["up", "down"]).nullable() });
 
 // ---------- account ----------
