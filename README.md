@@ -40,7 +40,7 @@ The browser never calls this service directly. It calls `/api/...` on the fronte
 | `src/server/billing/` | Token prices and cost calculation. |
 | `src/server/files/` | Upload checks, storage, the Anthropic Files API. |
 | `src/server/db.ts`, `repo.ts`, `auth.ts`, `schemas.ts` | Database pool and transactions, SQL, sessions and guards, request validation. |
-| `src/shared/` | Types, team and model constants, starting prompts and skills. **The frontend repository holds a copy of this folder; change both together.** |
+| `src/shared/` | `types.ts`, `user-types.ts` (teams, models, list prices) and `seed/` (starting prompts and skills, demo people). **The frontend repository holds the same `types.ts`, `user-types.ts` and `seed/seed.json`; change both together.** |
 | `db/migrations/` | SQL migrations, applied in filename order. |
 | `scripts/` | `migrate.ts`, `seed.ts`. |
 

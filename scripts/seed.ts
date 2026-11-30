@@ -2,7 +2,7 @@
  * Seeds reference data. Idempotent and additive: existing rows are never
  * changed or removed (ON CONFLICT DO NOTHING / insert-if-missing).
  *   pnpm db:seed              roles, screens, models, teams, skills, settings, bootstrap admins
- *   SEED_DEMO=1 pnpm db:seed  additionally inserts the demo people from the prototype
+ *   SEED_DEMO=1 pnpm db:seed  additionally inserts demo people for local development
  *   SEED_TEAM_BUDGETS=default pre-fills team budgets from seed.json instead of leaving them at 0 for the founder to allocate
  */
 import { Client } from "pg";

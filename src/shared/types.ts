@@ -1,9 +1,9 @@
 /**
  * Shared domain types for NUPI AI.
  *
- * In the UI prototype these shapes are held in a client-side mock store.
- * When Supabase is wired in, they map 1:1 onto database tables
- * (profiles, chats, messages, type_settings, skills, usage_log).
+ * These are the shapes the API sends and the browser holds. The backend maps
+ * them from the nupi_ai tables (src/server/repo.ts in the backend repository).
+ * This file exists in both repositories; change both together.
  */
 
 export type UserType =
@@ -58,7 +58,7 @@ export interface Attachment {
   name: string;
   size: number;
   mime: string;
-  /** Object URL in the prototype; signed Storage URL later. */
+  /** Local preview URL for an image picked in this browser session. Not sent by the server. */
   url?: string;
 }
 

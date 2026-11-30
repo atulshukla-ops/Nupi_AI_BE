@@ -1,6 +1,7 @@
 /**
- * Seed users and chats for the prototype. Admins are created directly in the
- * database in the real app; here they are simply flagged in the seed.
+ * Demo people for local development, inserted by `SEED_DEMO=1 pnpm db:seed`.
+ * Never seed these into a shared or production database. Real admins come
+ * from NEXT_PUBLIC_ADMIN_EMAILS.
  */
 import type { Chat, Message, User, UsageEntry } from "../types";
 
