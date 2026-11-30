@@ -158,6 +158,18 @@ export async function deleteMessagesFrom(chatId: string, fromMessageId: string, 
            AND (created_on, chat_messages_id) ${inclusive ? ">=" : ">"} ((SELECT created_on FROM chat_messages WHERE chat_messages_id=$2::bigint), $2::bigint)`, [chatId, fromMessageId, by]);
 }
 
+/**
+ * The prompt a chat runs on. Taken from the team prompt and the person's
+ * instructions at the chat's first message and returned unchanged afterwards,
+ * so the start of every request in a chat is byte-identical and stays cached.
+ */
+export async function chatPromptSnapshot(chatId: string, teamPrompt: string, instructions: string) {
+  const r = await one<{ system_prompt_snapshot: string; instructions_snapshot: string }>(
+    `UPDATE chat_master SET system_prompt_snapshot=COALESCE(system_prompt_snapshot,$2), instructions_snapshot=COALESCE(instructions_snapshot,$3)
+     WHERE chat_master_id=$1::bigint RETURNING system_prompt_snapshot, instructions_snapshot`, [chatId, teamPrompt, instructions]);
+  return { teamPrompt: r?.system_prompt_snapshot ?? teamPrompt, instructions: r?.instructions_snapshot ?? instructions };
+}
+
 /** A reply already produced for this idempotency key, if the caller owns it. */
 export async function findReplyByRequestId(requestId: string, userId: string) {
   return one<{ chat_messages_id: string; chat_master_id: string; content: string; status: string; stop_reason: string | null }>(
@@ -195,7 +207,9 @@ export async function spendSnapshot(userId: string, type: UserType) {
 }
 
 export interface ReplyOutcome { messageId: string; content: string; status: "complete" | "stopped" | "truncated" | "error"; stopReason: string | null }
-export interface UsageRecord { userId: string; type: UserType; model: string; inputTokens: number; outputTokens: number; cacheRead: number; costUsd: number; startedAt: Date; status: string }
+export interface UsageRecord { userId: string; type: UserType; model: string;
+  /** The whole prompt: uncached input + cache read + cache written. */
+  inputTokens: number; outputTokens: number; cacheRead: number; cacheWrite5m: number; cacheWrite1h: number; costUsd: number; startedAt: Date; status: string }
 
 /**
  * Finishes a reply: saves its text and state and, when anything was generated,
@@ -210,9 +224,9 @@ export async function finishReply(reply: ReplyOutcome, usage: UsageRecord | null
     if (!usage) return;
     const a = usage;
     const r = await one<{ ai_request_logs_id: string }>(`
-      INSERT INTO ai_request_logs (users_master_id, ai_model_master_id, user_type_master_id, chat_messages_id, request_payload, request_tokens, response_payload, response_tokens, cache_read_tokens, cost_usd, status, request_time, response_time, log_date, created_by, created_on)
-      VALUES ($1::bigint,(SELECT ai_model_master_id FROM ai_model_master WHERE model_code=$2 AND is_deleted=false),(SELECT user_type_master_id FROM user_type_master WHERE type_code=$3),$4::bigint,'',$5,NULL,$6,$7,$8,$9,$10,now(),current_date,$1::bigint,now()) RETURNING ai_request_logs_id`,
-      [a.userId, a.model, a.type, reply.messageId, a.inputTokens, a.outputTokens, a.cacheRead, a.costUsd, a.status, a.startedAt]);
+      INSERT INTO ai_request_logs (users_master_id, ai_model_master_id, user_type_master_id, chat_messages_id, request_payload, request_tokens, response_payload, response_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens, cost_usd, status, request_time, response_time, log_date, created_by, created_on)
+      VALUES ($1::bigint,(SELECT ai_model_master_id FROM ai_model_master WHERE model_code=$2 AND is_deleted=false),(SELECT user_type_master_id FROM user_type_master WHERE type_code=$3),$4::bigint,'',$5,NULL,$6,$7,$8,$9,$10,$11,$12,now(),current_date,$1::bigint,now()) RETURNING ai_request_logs_id`,
+      [a.userId, a.model, a.type, reply.messageId, a.inputTokens, a.outputTokens, a.cacheRead, a.cacheWrite5m, a.cacheWrite1h, a.costUsd, a.status, a.startedAt]);
     const tokens = a.inputTokens + a.outputTokens;
     // Quota + ledger (house-style bookkeeping; the authoritative spend is ai_request_logs).
     const prev = await one<{ consumed_tokens: string }>(`UPDATE user_token_quota SET consumed_tokens=consumed_tokens+$2, consumed_usd=consumed_usd+$3, modified_on=now(), modified_by=$1::bigint WHERE users_master_id=$1::bigint AND is_deleted=false RETURNING consumed_tokens`, [a.userId, tokens, a.costUsd]);

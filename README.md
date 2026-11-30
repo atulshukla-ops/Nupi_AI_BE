@@ -108,6 +108,14 @@ File bytes still stay in the browser: they are sent for the current turn only, a
 
 Request bodies are validated with Zod (`src/lib/server/schemas.ts`); multi-step writes run in one transaction (`withTransaction` in `src/lib/server/db.ts`).
 
+### Prompt caching and cost
+
+Every model call caches the unchanged start of the request. The team prompt is the first cached block (kept for an hour and shared by every chat of that team), the person's instructions come next, and a moving breakpoint follows the end of the conversation. A chat keeps the team prompt and instructions it started with (`chat_master.system_prompt_snapshot`, `instructions_snapshot`), so an admin's prompt edit or a change to personal instructions applies to new chats and never invalidates the cache of a running one. Never add anything that changes per request (dates, ids) to the system blocks.
+
+Cost is computed in `src/lib/server/billing/pricing.ts` from the usage the API reports, in five classes: uncached input, 5-minute cache writes, 1-hour cache writes, cache reads and output. The prices are columns on `ai_model_master`, including the Haiku 5.5 step above 100,000 prompt tokens. `ai_request_logs.request_tokens` is the whole prompt; `cache_read_tokens`, `cache_write_5m_tokens` and `cache_write_1h_tokens` break it down. Cache hit rate for a period is `sum(cache_read_tokens) / sum(request_tokens)`.
+
+The previous and new text of a team prompt edit are stored in `admin_audit_log.details`, which is the prompt history.
+
 ### Checks
 
 ```bash
@@ -116,7 +124,7 @@ pnpm lint
 pnpm test        # unit tests for the prompt-building rules (node:test through tsx)
 ```
 
-Run `pnpm db:migrate` after pulling: migration `0003` adds the columns the chat route needs.
+Run `pnpm db:migrate` after pulling: migrations `0003` and `0004` add the columns the chat route needs. Then run `pnpm db:seed` once so a fresh database gets the cache prices.
 
 ### Schema
 

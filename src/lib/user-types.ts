@@ -146,6 +146,18 @@ export const MODELS: Record<ModelId, ModelMeta> = {
   "claude-sonnet-5-5": { label: "Sonnet 5.5", short: "Sonnet 5.5", tier: "Everyday", blurb: "Fast and sharp for drafting, summaries and daily questions.", speed: 3, quality: 2, cost: 2, inPer1M: 2, outPer1M: 10 },
   "claude-haiku-5-5": { label: "Haiku 5.5", short: "Haiku 5.5", tier: "Fastest", blurb: "Near-instant replies for quick rewrites and lookups.", speed: 3, quality: 1, cost: 1, inPer1M: 0.1, outPer1M: 0.5 },
 };
+/**
+ * Cache prices and the long-prompt price step per model (USD per 1M tokens),
+ * from Anthropic's pricing page, checked 30 Nov 2026. Seeded into
+ * ai_model_master; the server always bills from the database row.
+ */
+export const MODEL_CACHE_PRICES: Record<ModelId, { cacheRead: number; cacheWrite5m: number; cacheWrite1h: number; longPromptThreshold: number | null; longPromptMultiplier: number }> = {
+  "claude-fable-5-1": { cacheRead: 0.25, cacheWrite5m: 12.5, cacheWrite1h: 20, longPromptThreshold: null, longPromptMultiplier: 1 },
+  "claude-opus-5-5": { cacheRead: 0.2, cacheWrite5m: 5, cacheWrite1h: 8, longPromptThreshold: null, longPromptMultiplier: 1 },
+  "claude-sonnet-5-5": { cacheRead: 0.1, cacheWrite5m: 2.5, cacheWrite1h: 4, longPromptThreshold: null, longPromptMultiplier: 1 },
+  // Haiku 5.5 costs five times more on every token once the prompt passes 100,000 tokens.
+  "claude-haiku-5-5": { cacheRead: 0.01, cacheWrite5m: 0.125, cacheWrite1h: 0.2, longPromptThreshold: 100_000, longPromptMultiplier: 5 },
+};
 export const MODEL_ORDER: ModelId[] = ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
 
 /** Models a user may pick. Fable is reserved for Founders; this is enforced, never advertised. */

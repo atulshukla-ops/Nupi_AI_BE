@@ -10,7 +10,7 @@ import { loadEnv } from "./env";
 import { dbConfig } from "../src/lib/db-config";
 import seed from "../src/lib/seed/seed.json";
 import { SEED_USERS } from "../src/lib/seed/users";
-import { USER_TYPES, USER_TYPE_ORDER, MODELS, MODEL_ORDER, COMPANY } from "../src/lib/user-types";
+import { USER_TYPES, USER_TYPE_ORDER, MODELS, MODEL_CACHE_PRICES, MODEL_ORDER, COMPANY } from "../src/lib/user-types";
 
 loadEnv();
 const url = process.env.DATABASE_URL;
@@ -44,6 +44,11 @@ async function main() {
     await c.query(`INSERT INTO ai_model_master (model_name, provider_name, model_code, display_name, input_price_per_1m, output_price_per_1m, founder_only, sort_order, created_by, created_on)
       SELECT $1::varchar,'anthropic',$2::varchar,$3::varchar,$4::numeric,$5::numeric,$6::boolean,$7::int,$8::bigint,now() WHERE NOT EXISTS (SELECT 1 FROM ai_model_master WHERE model_code=$2::varchar AND is_deleted=false)`,
       [m.label, id, m.label, m.inPer1M, m.outPer1M, id === "claude-fable-5-1", i, SYSTEM]);
+    // Cache prices: fill them in only where they are still blank, so an admin's later edit is never overwritten.
+    const cp = MODEL_CACHE_PRICES[id];
+    await c.query(`UPDATE ai_model_master SET cache_read_price_per_1m=$2::numeric, cache_write_5m_price_per_1m=$3::numeric, cache_write_1h_price_per_1m=$4::numeric, long_prompt_threshold=$5::int, long_prompt_multiplier=$6::numeric
+      WHERE model_code=$1::varchar AND is_deleted=false AND cache_read_price_per_1m=0`,
+      [id, cp.cacheRead, cp.cacheWrite5m, cp.cacheWrite1h, cp.longPromptThreshold, cp.longPromptMultiplier]);
   }
 
   // Teams + skills

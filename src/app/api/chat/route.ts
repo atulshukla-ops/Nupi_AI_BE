@@ -20,7 +20,8 @@ import Anthropic from "@anthropic-ai/sdk";
 import { anthropic } from "@/lib/server/anthropic";
 import { requireApproved, errorResponse, HttpError } from "@/lib/server/auth";
 import { q, one, withTransaction } from "@/lib/server/db";
-import { companySettings, deleteMessagesFrom, findReplyByRequestId, finishReply, insertMessage, listHistory, loadChat, loadSkillFor, spendSnapshot } from "@/lib/server/repo";
+import { chatPromptSnapshot, companySettings, deleteMessagesFrom, findReplyByRequestId, finishReply, insertMessage, listHistory, loadChat, loadSkillFor, spendSnapshot } from "@/lib/server/repo";
+import { costUsd as costOf, estimatedUsage, pricesFromRow, promptTokens, usageFromApi, type TokenUsage } from "@/lib/server/billing/pricing";
 import { chatSend, parseBody } from "@/lib/server/schemas";
 import { buildUserBlocks, replyStatus, retainableBlocks, toMessages, type Block } from "@/lib/server/chat/prompt";
 
@@ -53,8 +54,8 @@ export async function POST(req: Request) {
 
     const chat = await loadChat(body.chatId, me.id);
     if (!chat) throw new HttpError(404, "Chat not found");
-    const model = await one<{ model_code: string; founder_only: boolean; input_price_per_1m: string; output_price_per_1m: string }>(
-      `SELECT model_code, founder_only, input_price_per_1m, output_price_per_1m FROM ai_model_master WHERE model_code=$1 AND is_deleted=false AND is_active=true`, [body.model]);
+    const model = await one<{ model_code: string; founder_only: boolean; input_price_per_1m: string; output_price_per_1m: string; cache_read_price_per_1m: string; cache_write_5m_price_per_1m: string; cache_write_1h_price_per_1m: string; long_prompt_threshold: number | null; long_prompt_multiplier: string }>(
+      `SELECT model_code, founder_only, input_price_per_1m, output_price_per_1m, cache_read_price_per_1m, cache_write_5m_price_per_1m, cache_write_1h_price_per_1m, long_prompt_threshold, long_prompt_multiplier FROM ai_model_master WHERE model_code=$1 AND is_deleted=false AND is_active=true`, [body.model]);
     if (!model) throw new HttpError(400, "Unknown model");
     if (model.founder_only && me.type !== "founder") throw new HttpError(403, "That model is not available for your team");
 
@@ -119,21 +120,31 @@ export async function POST(req: Request) {
 
     // ---- conversation from the database, exactly as stored ----
     const messages = toMessages(await listHistory(chat.id), { id: turn.userMessageId, blocks: turn.blocks });
-    const system = [team?.system_prompt ?? "", me.personalInstructions?.trim() ? `PERSONAL PREFERENCES OF THIS USER\n${me.personalInstructions.trim()}` : ""].filter(Boolean).join("\n\n");
+    // ---- the cached prefix: most stable first ----
+    // 1. The team prompt as it was when this chat started: the same bytes for every chat of the team
+    //    started on that prompt, so one cache entry serves them all. Kept for an hour.
+    // 2. This person's instructions as they were when the chat started.
+    // 3. The conversation; the top-level cache_control below moves a breakpoint to its end each turn.
+    // Nothing that changes per request (dates, ids) may ever be added to these blocks.
+    const snap0 = await chatPromptSnapshot(chat.id, team?.system_prompt ?? "", me.personalInstructions?.trim() ?? "");
+    const system: Anthropic.TextBlockParam[] = [];
+    if (snap0.teamPrompt.trim()) system.push({ type: "text", text: snap0.teamPrompt, cache_control: { type: "ephemeral", ttl: "1h" } });
+    if (snap0.instructions.trim()) system.push({ type: "text", text: `PERSONAL PREFERENCES OF THIS USER\n${snap0.instructions.trim()}` });
+    const systemChars = system.reduce((n, b) => n + b.text.length, 0);
     const startedAt = new Date();
-    const inPrice = Number(model.input_price_per_1m), outPrice = Number(model.output_price_per_1m);
+    const prices = pricesFromRow(model);
 
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
         let acc = "";
-        let usage: { input: number; output: number; cacheRead: number } | null = null;
+        let usage: TokenUsage | null = null;
         let stopReason: string | null = null;
         let errorMsg: string | null = null;
         const send = (o: unknown) => { try { controller.enqueue(line(o)); } catch { /* the browser went away */ } };
         send({ t: "start", messageId: turn.assistantId, userMessageId: turn.userMessageId });
         try {
           const client = anthropic();
-          const common = { model: model.model_code, max_tokens: 16000, system: system || undefined, messages };
+          const common = { model: model.model_code, max_tokens: 16000, system: system.length ? system : undefined, messages, cache_control: { type: "ephemeral" as const } };
           const onText = (text: string) => { acc += text; send({ t: "text", text }); };
           let final: Anthropic.Message | Anthropic.Beta.BetaMessage;
           if (model.model_code === "claude-haiku-5-5") {
@@ -149,26 +160,26 @@ export async function POST(req: Request) {
           }
           stopReason = final.stop_reason;
           if (final.stop_reason === "refusal") onText("\n\n_I can't help with that request._");
-          usage = { input: final.usage.input_tokens, output: final.usage.output_tokens, cacheRead: final.usage.cache_read_input_tokens ?? 0 };
+          usage = usageFromApi(final.usage);
         } catch (err) {
           if (!req.signal.aborted) errorMsg = describe(err);
         }
         const stopped = req.signal.aborted;
         const status = replyStatus({ stopped, errored: !!errorMsg, stopReason });
         // Partial replies still cost tokens: estimate when the provider could not report.
-        const est = usage ?? { input: Math.ceil((system.length + JSON.stringify(messages).length) / 4), output: Math.ceil(acc.length / 4), cacheRead: 0 };
-        const costUsd = (est.input * inPrice + est.output * outPrice) / 1_000_000;
+        const est = usage ?? estimatedUsage(systemChars + JSON.stringify(messages).length, acc.length);
+        const costUsd = costOf(est, prices);
         const content = errorMsg && !acc ? `> ⚠️ ${errorMsg}` : errorMsg ? `${acc}\n\n> ⚠️ ${errorMsg}` : acc;
         const charged = !!(acc || usage);
         try {
           await finishReply(
             { messageId: turn.assistantId, content, status, stopReason },
-            charged ? { userId: me.id, type: me.type, model: model.model_code, inputTokens: est.input, outputTokens: est.output, cacheRead: est.cacheRead, costUsd, startedAt, status: stopped ? "stopped" : errorMsg ? "error" : usage ? "ok" : "estimated" } : null,
+            charged ? { userId: me.id, type: me.type, model: model.model_code, inputTokens: promptTokens(est), outputTokens: est.output, cacheRead: est.cacheRead, cacheWrite5m: est.cacheWrite5m, cacheWrite1h: est.cacheWrite1h, costUsd, startedAt, status: stopped ? "stopped" : errorMsg ? "error" : usage ? "ok" : "estimated" } : null,
           );
         } catch (e) { console.error("saving the reply failed", e); }
         if (!stopped) {
           if (errorMsg) send({ t: "error", message: errorMsg });
-          send({ t: "done", usage: { ...est, costUsd: charged ? costUsd : 0, model: model.model_code }, status, stopReason });
+          send({ t: "done", usage: { input: promptTokens(est), output: est.output, cacheRead: est.cacheRead, costUsd: charged ? costUsd : 0, model: model.model_code }, status, stopReason });
         }
         try { controller.close(); } catch {}
       },
