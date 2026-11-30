@@ -118,10 +118,20 @@ Everything lives in schema `nupi_ai`. `0001_base_from_cto.sql` is the CTO's base
 
 Roles: `Admin` (founders only, assigns roles), `SubAdmin` (everything an admin does except roles), `Member`. Every admin action is written to `admin_audit_log`.
 
+## Working without a Claude key
+
+Set `FAKE_MODEL=1` in `.env.local` to replace Claude with a predictable stand-in (`src/server/fake-model.ts`). Replies start with `FAKE[...]` and describe what the model was sent. It is refused in production. Remove the line to talk to the real model.
+
+`pnpm test:api` uses the same stand-in. It creates a throwaway database named `<your database>_test` on the server `DATABASE_URL` points at, migrates and seeds it, starts the real server on port 4100 in test mode, and runs `tests/api.test.ts` (sign-in, chat, caching fields, edit and regenerate, Stop, reply recovery, budgets under parallel requests, the reaper, files, admin). Test mode only works when the database name ends in `_test`.
+
+See `docs/RUNBOOK.md` for deploying and for what to check when something is wrong. `Dockerfile` builds one image for the web process, the worker and the migrations. `.github/workflows/ci.yml` runs lint, typecheck, unit tests and the API tests on every push.
+
 ## Checks
 
 ```bash
 pnpm typecheck   # tsc --noEmit
 pnpm lint
+pnpm test:api    # end-to-end: real server + real PostgreSQL + stand-in model (no Claude key needed)
+pnpm db:status   # read-only: connection, applied migrations, row counts
 pnpm test        # unit tests: prompt building, pricing, budgets, limits, file detection
 ```

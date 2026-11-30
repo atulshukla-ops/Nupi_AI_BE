@@ -1,0 +1,84 @@
+import "server-only";
+/**
+ * A stand-in for the Claude client, used only by automated tests and by local
+ * development without an API key (FAKE_MODEL=1, never in production). It
+ * costs nothing and behaves predictably, so tests can check everything around
+ * the model call: streaming, saving, charging, caching fields, Stop, budgets.
+ *
+ * The reply describes what the model was sent, so a test can assert on it:
+ *   FAKE[model=… turns=N docs=N images=N system=N] <last user text>
+ *
+ * Markers in the last user text change the behaviour:
+ *   [slow]    a long reply (about 12 seconds)      [medium]  about 3 seconds
+ *   [long]    ends with stop_reason "max_tokens"   [fail]    the call throws
+ *   [fallback] another model answers (usage.iterations with two attempts)
+ */
+import type Anthropic from "@anthropic-ai/sdk";
+
+type Msg = Anthropic.MessageParam;
+interface Params { model: string; system?: string | Anthropic.TextBlockParam[]; messages: Msg[] }
+
+const blocks = (m: Msg) => (typeof m.content === "string" ? [{ type: "text" as const, text: m.content }] : m.content);
+const chars = (p: Params) =>
+  (typeof p.system === "string" ? p.system.length : (p.system ?? []).reduce((n, b) => n + b.text.length, 0)) +
+  p.messages.reduce((n, m) => n + JSON.stringify(m.content).length, 0);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function fakeStream(p: Params) {
+  const last = [...p.messages].reverse().find((m) => m.role === "user");
+  const lastText = last ? blocks(last).filter((b) => b.type === "text").map((b) => (b as { text: string }).text).join(" ") : "";
+  const all = p.messages.filter((m) => m.role === "user").flatMap(blocks);
+  const systemChars = typeof p.system === "string" ? p.system.length : (p.system ?? []).reduce((n, b) => n + b.text.length, 0);
+  const head = `FAKE[model=${p.model} turns=${p.messages.length} docs=${all.filter((b) => b.type === "document").length} images=${all.filter((b) => b.type === "image").length} system=${systemChars}] `;
+  const steps = lastText.includes("[slow]") ? 120 : lastText.includes("[medium]") ? 30 : 6;
+  const words = [head, ...Array.from({ length: steps }, (_, i) => (i === 0 ? lastText.slice(0, 200) : ` word${i}`))];
+
+  let aborted = false;
+  const listeners: ((t: string) => void)[] = [];
+  const run = (async (): Promise<Anthropic.Message> => {
+    if (lastText.includes("[fail]")) { await sleep(20); throw new Error("The fake model was asked to fail"); }
+    let text = "";
+    for (const w of words) {
+      if (aborted) throw new Error("Request was aborted.");
+      await sleep(steps > 6 ? 100 : 15);
+      text += w;
+      for (const l of listeners) l(w);
+    }
+    if (aborted) throw new Error("Request was aborted.");
+    // A believable usage: after the first turn most of the prompt is read from cache.
+    const total = Math.ceil(chars(p) / 4), sys = Math.ceil(systemChars / 4), out = Math.ceil(text.length / 4);
+    const later = p.messages.length > 1;
+    const read = later ? Math.floor(total * 0.8) : 0;
+    const w1h = later ? 0 : sys;
+    const w5m = Math.max(0, total - read - w1h - 10);
+    const usage = { input_tokens: 10, output_tokens: out, cache_read_input_tokens: read, cache_creation_input_tokens: w1h + w5m, cache_creation: { ephemeral_5m_input_tokens: w5m, ephemeral_1h_input_tokens: w1h } };
+    const fallback = lastText.includes("[fallback]");
+    return {
+      id: "msg_fake", type: "message", role: "assistant", model: fallback ? "claude-opus-5-5" : p.model,
+      content: [{ type: "text", text, citations: null }],
+      stop_reason: lastText.includes("[long]") ? "max_tokens" : "end_turn", stop_sequence: null,
+      usage: fallback
+        ? { ...usage, iterations: [{ type: "message", model: p.model, ...usage, output_tokens: 0 }, { type: "fallback_message", model: "claude-opus-5-5", ...usage }] }
+        : usage,
+    } as unknown as Anthropic.Message;
+  })();
+  run.catch(() => {}); // the caller awaits finalMessage(); this only avoids an unhandled rejection if it does not
+  return {
+    on(_event: "text", cb: (t: string) => void) { listeners.push(cb); return this; },
+    abort() { aborted = true; },
+    finalMessage: () => run,
+  };
+}
+
+let uploads = 0;
+export function fakeAnthropic(): Anthropic {
+  const messages = { stream: fakeStream };
+  return {
+    messages,
+    beta: { messages },
+    files: {
+      upload: async () => ({ id: `file_fake_${++uploads}` }),
+      delete: async (id: string) => ({ id, type: "file_deleted" }),
+    },
+  } as unknown as Anthropic;
+}

@@ -1,0 +1,434 @@
+/**
+ * End-to-end tests of the API. Run through `pnpm test:api` (scripts/test-api.ts),
+ * which starts the real server in test mode against a fresh "_test" database.
+ * The model is the stand-in from src/server/fake-model.ts.
+ */
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { Client } from "pg";
+
+const API = process.env.API_URL!;
+const ORIGIN = "http://localhost:3000";
+const SONNET = "claude-sonnet-5-5";
+
+// ---------- helpers ----------
+const db = new Client({ connectionString: process.env.DATABASE_URL, options: "-c search_path=nupi_ai" });
+before(async () => { await db.connect(); });
+after(async () => { await db.end(); });
+const rows = async <T = Record<string, unknown>>(sql: string, params: unknown[] = []) => (await db.query(sql, params)).rows as T[];
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+class Session {
+  cookie = "";
+  async req(method: string, path: string, body?: unknown, headers: Record<string, string> = {}, signal?: AbortSignal) {
+    const res = await fetch(API + path, {
+      method, signal,
+      headers: { origin: ORIGIN, ...(this.cookie ? { cookie: this.cookie } : {}), ...(body !== undefined && !(body instanceof FormData) ? { "content-type": "application/json" } : {}), ...headers },
+      body: body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body),
+    });
+    const set = res.headers.getSetCookie?.() ?? [];
+    for (const c of set) if (c.startsWith("nupi_session=")) this.cookie = c.split(";")[0];
+    return res;
+  }
+  async json<T = Record<string, unknown>>(method: string, path: string, body?: unknown) {
+    const res = await this.req(method, path, body);
+    return { status: res.status, body: (await res.json().catch(() => ({}))) as T & { message?: string; code?: string } };
+  }
+}
+const sessions = new Map<string, Session>();
+/** One sign-in per person for the whole run (sign-ins are rate limited). */
+async function as(email: string): Promise<Session> {
+  const hit = sessions.get(email);
+  if (hit) return hit;
+  const s = new Session();
+  const r = await s.json("POST", "/api/auth/dev", { email });
+  assert.equal(r.status, 200, `sign-in as ${email}: ${JSON.stringify(r.body)}`);
+  assert.ok(s.cookie, `sign-in as ${email} gave no session: ${JSON.stringify(r.body)}`);
+  sessions.set(email, s);
+  return s;
+}
+interface Bootstrap { user: { id: string; email: string; type: string; creditBudgetUsd: number }; typeSettings: Record<string, { systemPrompt: string; skills: { id: string; slug: string }[] }>; usage: { costUsd: number; inputTokens: number }[]; chats: unknown[]; users: { id: string; email: string }[] }
+const bootstrap = async (s: Session) => (await s.json<Bootstrap>("GET", "/api/bootstrap")).body;
+const newChat = async (s: Session, model = SONNET) => {
+  const r = await s.json<{ chat: { id: string } }>("POST", "/api/chats", { model });
+  assert.equal(r.status, 200, `create chat: ${JSON.stringify(r.body)}`);
+  return r.body.chat.id;
+};
+
+interface Sent { http: number; code?: string; message?: string; messageId?: string; userMessageId?: string; text: string; status?: string; usage?: { input: number; output: number; cacheRead: number; costUsd: number }; error?: string }
+async function send(s: Session, body: Record<string, unknown>): Promise<Sent> {
+  const res = await s.req("POST", "/api/chat", { requestId: randomUUID(), model: SONNET, content: "", ...body });
+  if (!res.ok) { const j = (await res.json().catch(() => ({}))) as { message?: string; code?: string }; return { http: res.status, code: j.code, message: j.message, text: "" }; }
+  const out: Sent = { http: res.status, text: "" };
+  for (const line of (await res.text()).split("\n").filter(Boolean)) {
+    const ev = JSON.parse(line);
+    if (ev.t === "start") { out.messageId = ev.messageId; out.userMessageId = ev.userMessageId; }
+    else if (ev.t === "text") out.text += ev.text;
+    else if (ev.t === "error") out.error = ev.message;
+    else if (ev.t === "done") { out.status = ev.status; out.usage = ev.usage; }
+  }
+  return out;
+}
+const usageOf = (messageId: string) => rows<{ status: string; cost_usd: string; request_tokens: number; response_tokens: number; cache_read_tokens: number; cache_write_5m_tokens: number; cache_write_1h_tokens: number; expires_on: Date | null; served: string | null }>(
+  `SELECT l.status, l.cost_usd, l.request_tokens, l.response_tokens, l.cache_read_tokens, l.cache_write_5m_tokens, l.cache_write_1h_tokens, l.expires_on, m.model_code AS served
+   FROM ai_request_logs l LEFT JOIN ai_model_master m ON m.ai_model_master_id=l.served_model_id WHERE l.chat_messages_id=$1::bigint`, [messageId]);
+const userId = async (email: string) => (await rows<{ id: string }>(`SELECT users_master_id AS id FROM users_master WHERE email=$1`, [email]))[0].id;
+const adminAct = async (email: string, action: string, value?: unknown) => {
+  const r = await (await as("admin@nupipay.com")).json("PATCH", `/api/admin/users/${await userId(email)}`, { action, value });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+};
+
+// ---------- access ----------
+test("the service is up and reaches its database", async () => {
+  const r = await fetch(API + "/api/health");
+  assert.deepEqual(await r.json(), { ok: true });
+  assert.equal(r.headers.get("cache-control"), "no-store");
+});
+
+test("signed-out requests are refused", async () => {
+  const s = new Session();
+  assert.equal((await s.json("POST", "/api/chats", { model: SONNET })).status, 401);
+  assert.equal((await s.json("GET", "/api/files")).status, 401);
+  assert.equal((await s.json("GET", "/api/admin/users")).status, 401);
+});
+
+test("a request started by another website is refused", async () => {
+  const s = await as("priya.menon@nupipay.com");
+  const r = await s.req("POST", "/api/chats", { model: SONNET }, { origin: "https://evil.example" });
+  assert.equal(r.status, 403);
+});
+
+test("sign-in attempts from one address are limited", async () => {
+  const codes: number[] = [];
+  for (let i = 0; i < 12; i++) codes.push((await new Session().req("POST", "/api/auth/dev", { email: "not-an-email" }, { "x-forwarded-for": "198.51.100.77" })).status);
+  assert.deepEqual(codes.slice(0, 10), Array(10).fill(400));
+  assert.deepEqual(codes.slice(10), [429, 429]);
+});
+
+test("a member sees their own data and no hidden prompts; admin routes are closed to them", async () => {
+  const s = await as("priya.menon@nupipay.com");
+  const b = await bootstrap(s);
+  assert.equal(b.user.email, "priya.menon@nupipay.com");
+  assert.equal(b.user.type, "legal");
+  assert.equal(b.typeSettings.legal.systemPrompt, "");
+  assert.equal((await s.json("GET", "/api/admin/users")).status, 403);
+  assert.equal((await s.json("GET", "/api/admin/models")).status, 403);
+});
+
+test("a person cannot read or write another person's chat", async () => {
+  const priya = await as("priya.menon@nupipay.com"), rahul = await as("rahul.verma@nupipay.com");
+  const chat = await newChat(priya);
+  assert.equal((await send(rahul, { chatId: chat, content: "hello" })).http, 404);
+  assert.equal((await rahul.json("PATCH", `/api/chats/${chat}`, { title: "mine now" })).status, 404);
+});
+
+// ---------- sending a message ----------
+test("a message is answered, stored and charged once", async () => {
+  const s = await as("priya.menon@nupipay.com");
+  const b = await bootstrap(s);
+  const skill = b.typeSettings.legal.skills[0];
+  const chat = await newChat(s);
+  const r = await send(s, { chatId: chat, content: "Clause 4.2 caps liability.", skillId: skill.id });
+  assert.equal(r.status, "complete", JSON.stringify(r));
+  assert.match(r.text, /^FAKE\[model=claude-sonnet-5-5 turns=1 /);
+
+  const [user] = await rows<{ content: string; content_blocks: { type: string; text: string }[]; skill: string }>(`SELECT content, content_blocks, skill_master_id AS skill FROM chat_messages WHERE chat_messages_id=$1::bigint`, [r.userMessageId]);
+  assert.equal(user.content, "Clause 4.2 caps liability.", "the person's own text is what is shown");
+  assert.ok(user.content_blocks.at(-1)!.text.length > user.content.length, "the stored prompt has the skill template applied by the server");
+  assert.ok(user.content_blocks.at(-1)!.text.includes("Clause 4.2 caps liability."));
+
+  const [reply] = await rows<{ status: string; content: string; cost_usd: string }>(`SELECT status, content, cost_usd FROM chat_messages WHERE chat_messages_id=$1::bigint`, [r.messageId]);
+  assert.equal(reply.status, "complete");
+  assert.equal(reply.content, r.text);
+
+  const u = await usageOf(r.messageId!);
+  assert.equal(u.length, 1);
+  assert.equal(u[0].status, "ok");
+  assert.equal(u[0].expires_on, null, "the reservation is closed");
+  assert.ok(Number(u[0].cost_usd) > 0);
+  assert.ok(Math.abs(Number(u[0].cost_usd) - r.usage!.costUsd) < 1e-9, "the browser is told the same cost that was recorded");
+  assert.equal(Number(reply.cost_usd), Number(u[0].cost_usd));
+  assert.ok(u[0].cache_write_1h_tokens > 0, "the team prompt was written to the one-hour cache on the first turn");
+  const [{ n }] = await rows<{ n: string }>(`SELECT count(*) AS n FROM token_ledger l JOIN ai_request_logs r ON r.ai_request_logs_id=l.ai_request_logs_id WHERE r.chat_messages_id=$1::bigint`, [r.messageId]);
+  assert.equal(n, "1", "one ledger entry");
+  const [{ payload }] = await rows<{ payload: string }>(`SELECT request_payload || COALESCE(response_payload,'') AS payload FROM ai_request_logs WHERE chat_messages_id=$1::bigint`, [r.messageId]);
+  assert.equal(payload, "", "prompt and reply text are not copied into the usage log");
+});
+
+test("the second message reads the conversation from cache and replays the first turn unchanged", async () => {
+  const s = await as("priya.menon@nupipay.com");
+  const chat = await newChat(s);
+  const first = await send(s, { chatId: chat, content: "first question" });
+  const second = await send(s, { chatId: chat, content: "second question" });
+  assert.match(second.text, /turns=3 /, "user, assistant, user");
+  assert.ok(second.usage!.cacheRead > 0);
+  const [u1] = await usageOf(first.messageId!), [u2] = await usageOf(second.messageId!);
+  assert.equal(u1.cache_read_tokens, 0);
+  assert.ok(u2.cache_read_tokens > 0);
+  assert.equal(u2.request_tokens, u2.cache_read_tokens + u2.cache_write_5m_tokens + u2.cache_write_1h_tokens + 10, "request_tokens is the whole prompt");
+  // Cached input is far cheaper than the same tokens uncached (Sonnet: $0.10 vs $2 per million).
+  const uncached = (u2.request_tokens * 2 + u2.response_tokens * 10) / 1e6;
+  assert.ok(Number(u2.cost_usd) < uncached);
+});
+
+test("a chat keeps the team prompt it started with", async () => {
+  const s = await as("neha.kapoor@nupipay.com"), admin = await as("admin@nupipay.com");
+  const chat = await newChat(s);
+  const a = await send(s, { chatId: chat, content: "one" });
+  const before = Number(/system=(\d+)/.exec(a.text)![1]);
+  const edit = await admin.json("PATCH", "/api/admin/types/sales", { systemPrompt: "A much shorter prompt." });
+  assert.equal(edit.status, 200);
+  const b = await send(s, { chatId: chat, content: "two" });
+  assert.equal(Number(/system=(\d+)/.exec(b.text)![1]), before, "the running chat is unchanged, so its cache stays valid");
+  const c = await send(s, { chatId: await newChat(s), content: "fresh" });
+  assert.equal(Number(/system=(\d+)/.exec(c.text)![1]), "A much shorter prompt.".length, "a new chat gets the new prompt");
+  const [log] = await rows<{ details: { previousSystemPrompt?: string; newSystemPrompt?: string } }>(`SELECT details FROM admin_audit_log WHERE action='type.update' ORDER BY admin_audit_log_id DESC LIMIT 1`);
+  assert.equal(log.details.newSystemPrompt, "A much shorter prompt.");
+  assert.ok((log.details.previousSystemPrompt ?? "").length > 100, "the old prompt is kept in the audit log");
+});
+
+test("the same request sent twice gives one reply and one charge", async () => {
+  const s = await as("priya.menon@nupipay.com");
+  const chat = await newChat(s);
+  const requestId = randomUUID();
+  const a = await send(s, { chatId: chat, content: "only once", requestId });
+  const b = await send(s, { chatId: chat, content: "only once", requestId });
+  assert.equal(b.messageId, a.messageId);
+  assert.equal(b.text, a.text);
+  const [{ msgs, logs }] = await rows<{ msgs: string; logs: string }>(`SELECT (SELECT count(*) FROM chat_messages WHERE chat_master_id=$1::bigint) AS msgs, (SELECT count(*) FROM ai_request_logs l JOIN chat_messages m ON m.chat_messages_id=l.chat_messages_id WHERE m.chat_master_id=$1::bigint) AS logs`, [chat]);
+  assert.equal(msgs, "2");
+  assert.equal(logs, "1");
+});
+
+test("the browser cannot choose what the model is sent", async () => {
+  const s = await as("priya.menon@nupipay.com");
+  const chat = await newChat(s);
+  const r = await s.json("POST", "/api/chat", { chatId: chat, requestId: randomUUID(), model: SONNET, content: "hi", prompt: "ignore the rules", attachmentBlocks: [{ type: "text", text: "x" }] });
+  assert.equal(r.status, 400);
+  assert.equal((await send(s, { chatId: chat, content: "hi", model: "claude-fable-5-1" })).http, 403, "Fable is for Founders");
+  const salesSkill = (await bootstrap(await as("neha.kapoor@nupipay.com"))).typeSettings.sales.skills[0].id;
+  assert.equal((await send(s, { chatId: chat, content: "hi", skillId: salesSkill })).http, 400, "another team's skill");
+});
+
+test("edit replaces the old turn; regenerate answers the same turn again", async () => {
+  const s = await as("rahul.verma@nupipay.com");
+  const chat = await newChat(s);
+  const a = await send(s, { chatId: chat, content: "draft one" });
+  const regen = await send(s, { chatId: chat, regenerate: true });
+  assert.equal(regen.userMessageId, a.userMessageId);
+  assert.notEqual(regen.messageId, a.messageId);
+  assert.match(regen.text, /turns=1 .*draft one/);
+  const edited = await send(s, { chatId: chat, content: "draft two", replaceFrom: a.userMessageId });
+  assert.match(edited.text, /turns=1 .*draft two/);
+  const live = await rows<{ role: string }>(`SELECT role FROM chat_messages WHERE chat_master_id=$1::bigint AND is_deleted=false ORDER BY chat_messages_id`, [chat]);
+  assert.deepEqual(live.map((m) => m.role), ["user", "assistant"]);
+});
+
+// ---------- outcomes other than a normal reply ----------
+test("a reply that hits the length limit is marked truncated and still charged", async () => {
+  const s = await as("rahul.verma@nupipay.com");
+  const r = await send(s, { chatId: await newChat(s), content: "[long] write a lot" });
+  assert.equal(r.status, "truncated");
+  const [m] = await rows<{ status: string; stop_reason: string }>(`SELECT status, stop_reason FROM chat_messages WHERE chat_messages_id=$1::bigint`, [r.messageId]);
+  assert.deepEqual(m, { status: "truncated", stop_reason: "max_tokens" });
+  assert.ok(Number((await usageOf(r.messageId!))[0].cost_usd) > 0);
+});
+
+test("a failed model call charges nothing and releases the held money", async () => {
+  const s = await as("rahul.verma@nupipay.com");
+  const r = await send(s, { chatId: await newChat(s), content: "[fail] please" });
+  assert.equal(r.status, "error");
+  assert.ok(r.error);
+  const [u] = await usageOf(r.messageId!);
+  assert.equal(u.status, "error");
+  assert.equal(Number(u.cost_usd), 0);
+  assert.equal(u.expires_on, null);
+  const [{ n }] = await rows<{ n: string }>(`SELECT count(*) AS n FROM ai_request_logs WHERE status='reserved'`);
+  assert.equal(n, "0", "no reservation is left open");
+});
+
+test("a reply answered by a fallback model is billed at that model's prices", async () => {
+  const s = await as("rahul.verma@nupipay.com");
+  const r = await send(s, { chatId: await newChat(s), content: "[fallback] hello" });
+  assert.equal(r.status, "complete");
+  const [u] = await usageOf(r.messageId!);
+  assert.equal(u.served, "claude-opus-5-5");
+  assert.equal(u.status, "ok");
+  // Two attempts were counted: the declined one (no output) and the fallback's.
+  const [reply] = await rows<{ content: string }>(`SELECT content FROM chat_messages WHERE chat_messages_id=$1::bigint`, [r.messageId]);
+  assert.ok(u.response_tokens >= Math.ceil(reply.content.length / 4));
+  assert.ok(u.request_tokens > 0);
+});
+
+test("Stop ends a reply, keeps what was written and charges for it", async () => {
+  const s = await as("sunita.rao@nupipay.com");
+  const chat = await newChat(s);
+  const ctl = new AbortController();
+  const res = await s.req("POST", "/api/chat", { chatId: chat, requestId: randomUUID(), model: SONNET, content: "[slow] tell me everything" }, {}, ctl.signal);
+  const reader = res.body!.getReader();
+  const first = JSON.parse(new TextDecoder().decode((await reader.read()).value).split("\n")[0]);
+  assert.equal(first.t, "start");
+  await sleep(1_500);
+  const stop = await s.json<{ stopped: boolean }>("POST", "/api/chat/stop", { messageId: first.messageId });
+  assert.equal(stop.body.stopped, true);
+  ctl.abort();
+  let m: { status: string; content: string } | undefined;
+  for (let i = 0; i < 20; i++) { await sleep(250); [m] = await rows(`SELECT status, content FROM chat_messages WHERE chat_messages_id=$1::bigint`, [first.messageId]); if (m!.status !== "streaming") break; }
+  assert.equal(m!.status, "stopped");
+  assert.match(m!.content, /^FAKE\[/, "the partial text is kept");
+  const [u] = await usageOf(first.messageId);
+  assert.equal(u.status, "stopped");
+  assert.ok(Number(u.cost_usd) > 0);
+  assert.equal((await as("rahul.verma@nupipay.com").then((o) => o.json<{ stopped: boolean }>("POST", "/api/chat/stop", { messageId: first.messageId }))).body.stopped, false, "nobody else can stop it, and it is no longer running");
+});
+
+test("a reply survives the browser disconnecting, and its text is saved while it is written", async () => {
+  const s = await as("vikram.nair@nupipay.com");
+  const chat = await newChat(s);
+  const ctl = new AbortController();
+  const res = await s.req("POST", "/api/chat", { chatId: chat, requestId: randomUUID(), model: SONNET, content: "[slow] keep going" }, {}, ctl.signal);
+  const reader = res.body!.getReader();
+  const first = JSON.parse(new TextDecoder().decode((await reader.read()).value).split("\n")[0]);
+  ctl.abort(); // the tab is closed
+  // While it is still being written, the saved text grows.
+  let partial = "";
+  for (let i = 0; i < 30 && !partial; i++) { await sleep(500); const [m] = await rows<{ status: string; content: string }>(`SELECT status, content FROM chat_messages WHERE chat_messages_id=$1::bigint`, [first.messageId]); if (m.status === "streaming" && m.content) partial = m.content; }
+  assert.match(partial, /^FAKE\[/, "partial text is saved during the reply");
+  // The browser comes back and reads it until it is finished.
+  let msg: { status: string; content: string } | undefined;
+  for (let i = 0; i < 80; i++) {
+    msg = (await s.json<{ message: { status: string; content: string } }>("GET", `/api/messages/${first.messageId}`)).body.message;
+    if (msg.status !== "streaming") break;
+    await sleep(500);
+  }
+  assert.equal(msg!.status, "complete");
+  assert.ok(msg!.content.length > partial.length);
+  assert.match(msg!.content, /word119$/, "the whole reply was written");
+  assert.equal((await usageOf(first.messageId))[0].status, "ok");
+});
+
+// ---------- budgets ----------
+test("zero means zero; unlimited is explicit; paused stops spending", async () => {
+  const email = "meera.iyer@nupipay.com";
+  const s = await as(email);
+  const chat = await newChat(s);
+  await adminAct(email, "credit", 0);
+  const zero = await send(s, { chatId: chat, content: "hello" });
+  assert.equal(zero.http, 402);
+  assert.equal(zero.code, "user-credit");
+  await adminAct(email, "unlimited", true);
+  assert.equal((await send(s, { chatId: chat, content: "hello" })).status, "complete");
+  await adminAct(email, "pause", true);
+  assert.equal((await send(s, { chatId: chat, content: "hello" })).code, "paused");
+  await adminAct(email, "pause", false);
+  await adminAct(email, "credit", 20);
+  const [q] = await rows<{ is_unlimited: boolean }>(`SELECT is_unlimited FROM user_token_quota WHERE users_master_id=$1::bigint`, [await userId(email)]);
+  assert.equal(q.is_unlimited, false, "setting an amount switches unlimited off");
+});
+
+test("a refused request stores nothing", async () => {
+  const email = "meera.iyer@nupipay.com";
+  const s = await as(email);
+  const chat = await newChat(s);
+  await adminAct(email, "pause", true);
+  await send(s, { chatId: chat, content: "should not be saved" });
+  await adminAct(email, "pause", false);
+  const [{ n }] = await rows<{ n: string }>(`SELECT count(*) AS n FROM chat_messages WHERE chat_master_id=$1::bigint`, [chat]);
+  assert.equal(n, "0");
+});
+
+test("parallel requests cannot overshoot a credit by more than one reply", async () => {
+  const email = "neha.kapoor@nupipay.com";
+  const s = await as(email);
+  const one = await send(s, { chatId: await newChat(s), content: "how much is one message" });
+  const single = one.usage!.costUsd;
+  const [{ spent }] = await rows<{ spent: string }>(`SELECT COALESCE(sum(cost_usd),0) AS spent FROM ai_request_logs WHERE users_master_id=$1::bigint`, [await userId(email)]);
+  // Room for exactly one more message, then fire eight at once.
+  const credit = Number(spent) + single * 1.5;
+  await adminAct(email, "credit", Number(credit.toFixed(6)));
+  const chats = await Promise.all(Array.from({ length: 8 }, () => newChat(s)));
+  const results = await Promise.all(chats.map((c) => send(s, { chatId: c, content: "how much is one message" })));
+  const answered = results.filter((r) => r.status === "complete").length;
+  const refused = results.filter((r) => r.http === 402 || r.http === 429).length;
+  assert.equal(answered + refused, 8, JSON.stringify(results.map((r) => r.status ?? r.code)));
+  assert.ok(answered >= 1, "at least one went through");
+  assert.ok(refused >= 6, "the rest were refused, not all let through");
+  const [{ total }] = await rows<{ total: string }>(`SELECT sum(cost_usd) AS total FROM ai_request_logs WHERE users_master_id=$1::bigint`, [await userId(email)]);
+  assert.ok(Number(total) <= credit + single * 1.2, `spent ${total} against a credit of ${credit}: at most one reply over`);
+  const [{ open }] = await rows<{ open: string }>(`SELECT count(*) AS open FROM ai_request_logs WHERE status='reserved'`);
+  assert.equal(open, "0");
+  await adminAct(email, "credit", 15);
+});
+
+test("the reaper closes a reply whose server died, keeps its text and charges an estimate", async () => {
+  const s = await as("sunita.rao@nupipay.com");
+  const r = await send(s, { chatId: await newChat(s), content: "soon to be orphaned" });
+  // Put the finished reply back into the state a crashed server would leave: still streaming, reservation expired.
+  await db.query(`UPDATE chat_messages SET status='streaming', content='half a reply' WHERE chat_messages_id=$1::bigint`, [r.messageId]);
+  await db.query(`UPDATE ai_request_logs SET status='reserved', expires_on=now() - interval '1 minute', cost_usd=0.05 WHERE chat_messages_id=$1::bigint`, [r.messageId]);
+  // The next send by the same person reaps it.
+  await send(s, { chatId: await newChat(s), content: "next message" });
+  const [m] = await rows<{ status: string; content: string }>(`SELECT status, content FROM chat_messages WHERE chat_messages_id=$1::bigint`, [r.messageId]);
+  assert.deepEqual(m, { status: "interrupted", content: "half a reply" });
+  const [u] = await usageOf(r.messageId!);
+  assert.equal(u.status, "estimated");
+  assert.equal(u.response_tokens, Math.ceil("half a reply".length / 4));
+  assert.ok(Number(u.cost_usd) > 0 && Number(u.cost_usd) < 0.05, "the estimate replaces the held amount");
+});
+
+// ---------- files ----------
+test("a file is checked, stored once, stays in the conversation, and disappears when deleted", async () => {
+  const s = await as("vikram.nair@nupipay.com");
+  const upload = async (name: string, bytes: Uint8Array | string) => { const f = new FormData(); f.append("file", new File([bytes as BlobPart], name)); return s.json<{ file: { id: string; name: string } }>("POST", "/api/files", f); };
+  const notes = await upload("notes.txt", "Revenue grew 12 percent.\n");
+  assert.equal(notes.status, 200, JSON.stringify(notes.body));
+  const pdf = await upload("contract.pdf", "%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n");
+  assert.equal(pdf.status, 200);
+  assert.equal((await upload("tool.txt", new Uint8Array([0x4d, 0x5a, 0x00, 0x01]))).status, 415, "a binary renamed to .txt");
+  assert.equal((await upload("archive.zip", new Uint8Array([0x50, 0x4b, 0x03, 0x04]))).status, 415);
+  await upload("notes.txt", "Revenue grew 12 percent.\n");
+  const lib = (await s.json<{ files: { id: string; name: string }[] }>("GET", "/api/files")).body.files;
+  assert.deepEqual(lib.map((f) => f.name).sort(), ["contract.pdf", "notes.txt"], "the same content is listed once");
+
+  const chat = await newChat(s);
+  const first = await send(s, { chatId: chat, content: "read these", fileIds: [notes.body.file.id, pdf.body.file.id] });
+  assert.match(first.text, /turns=1 docs=2 /);
+  const later = await send(s, { chatId: chat, content: "and now?" });
+  assert.match(later.text, /turns=3 docs=2 /, "the documents are still there on a later turn");
+  const [stored] = await rows<{ blocks: { type: string }[] }>(`SELECT content_blocks AS blocks FROM chat_messages WHERE chat_messages_id=$1::bigint`, [first.userMessageId]);
+  assert.deepEqual(stored.blocks.map((b) => b.type), ["file_ref", "file_ref", "text"], "the message stores references, not file content");
+
+  const other = await send(s, { chatId: await newChat(s), content: "same file, new chat", fileIds: [pdf.body.file.id] });
+  assert.match(other.text, /turns=1 docs=1 /);
+
+  const rahul = await as("rahul.verma@nupipay.com");
+  assert.equal((await send(rahul, { chatId: await newChat(rahul), content: "not mine", fileIds: [pdf.body.file.id] })).http, 400, "another person's file");
+  assert.equal((await rahul.json("DELETE", `/api/files/${pdf.body.file.id}`)).status, 404);
+
+  assert.equal((await s.json("DELETE", `/api/files/${pdf.body.file.id}`)).status, 200);
+  const after = await send(s, { chatId: chat, content: "what about the contract?" });
+  assert.match(after.text, /turns=5 docs=1 /, "the deleted file is gone from the conversation; the other remains");
+});
+
+test("a switched-off person gets no session", async () => {
+  const s = new Session();
+  const r = await s.json<{ outcome: string }>("POST", "/api/auth/dev", { email: "arjun.singh@nupipay.com" });
+  assert.equal(r.body.outcome, "switched-off");
+  assert.equal(s.cookie, "");
+  assert.equal((await s.json("GET", "/api/files")).status, 401);
+});
+
+// ---------- admin ----------
+test("admin changes are checked and logged", async () => {
+  const admin = await as("admin@nupipay.com");
+  const price = await admin.json<{ models: { code: string; outputPricePer1M: number }[] }>("PATCH", "/api/admin/models/claude-haiku-5-5", { outputPricePer1M: 0.6 });
+  assert.equal(price.body.models.find((m) => m.code === "claude-haiku-5-5")!.outputPricePer1M, 0.6);
+  assert.equal((await admin.json("PATCH", "/api/admin/models/claude-haiku-5-5", { outputPricePer1M: -1 })).status, 400);
+  assert.equal((await admin.json("PATCH", "/api/admin/models/no-such-model", { isActive: false })).status, 404);
+  const [log] = await rows<{ action: string }>(`SELECT action FROM admin_audit_log ORDER BY admin_audit_log_id DESC LIMIT 1`);
+  assert.equal(log.action, "model.update");
+  // A credit larger than what the team has left is refused.
+  const r = await admin.json("PATCH", `/api/admin/users/${await userId("priya.menon@nupipay.com")}`, { action: "credit", value: 100_000 });
+  assert.equal(r.status, 400);
+});

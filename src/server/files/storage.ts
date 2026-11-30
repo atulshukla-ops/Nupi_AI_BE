@@ -15,6 +15,7 @@ import "server-only";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { testMode } from "../test-mode";
 
 export interface Storage {
   provider: "s3" | "local";
@@ -64,6 +65,6 @@ export function storage(): Storage {
   if (cached) return cached;
   const bucket = process.env.S3_BUCKET?.trim();
   if (bucket) return (cached = s3(bucket));
-  if (process.env.NODE_ENV === "production") throw new Error("File storage is not configured. Set S3_BUCKET and its credentials.");
+  if (process.env.NODE_ENV === "production" && !testMode()) throw new Error("File storage is not configured. Set S3_BUCKET and its credentials.");
   return (cached = local(process.env.FILE_STORAGE_DIR?.trim() || path.join(process.cwd(), ".data", "files")));
 }

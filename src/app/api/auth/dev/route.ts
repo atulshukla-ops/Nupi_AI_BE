@@ -5,14 +5,17 @@
  *   - ALLOW_DEV_SIGNIN=1        server-only switch; never set it on a shared or deployed environment
  *   - NEXT_PUBLIC_GOOGLE_SIGNIN=off   (shows the test picker in the UI)
  *   - NODE_ENV is not "production"
+ * or when the automated API tests run the server in test mode (src/server/test-mode.ts),
+ * which only works against a database whose name ends in "_test".
  */
 import { signIn } from "@/server/signin";
 import { errorResponse } from "@/server/auth";
 import { q } from "@/server/db";
 import { devSignIn, parseBody } from "@/server/schemas";
 import { rateLimit, requestIp } from "@/server/guard";
+import { testMode } from "@/server/test-mode";
 export const runtime = "nodejs";
-const enabled = () => process.env.ALLOW_DEV_SIGNIN === "1" && process.env.NEXT_PUBLIC_GOOGLE_SIGNIN === "off" && process.env.NODE_ENV !== "production";
+const enabled = () => testMode() || (process.env.ALLOW_DEV_SIGNIN === "1" && process.env.NEXT_PUBLIC_GOOGLE_SIGNIN === "off" && process.env.NODE_ENV !== "production");
 /** GET — people available in the test picker. */
 export async function GET() {
   if (!enabled()) return Response.json({ message: "Test sign-in is disabled" }, { status: 404 });
