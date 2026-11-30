@@ -56,7 +56,7 @@ const newChat = async (s: Session, model = SONNET) => {
   return r.body.chat.id;
 };
 
-interface Sent { http: number; code?: string; message?: string; messageId?: string; userMessageId?: string; text: string; status?: string; usage?: { input: number; output: number; cacheRead: number; costUsd: number }; error?: string }
+interface Sent { http: number; code?: string; message?: string; messageId?: string; userMessageId?: string; text: string; status?: string; usage?: { input: number; output: number; cacheRead: number; costUsd: number }; error?: string; searches?: number }
 async function send(s: Session, body: Record<string, unknown>): Promise<Sent> {
   const res = await s.req("POST", "/api/chat", { requestId: randomUUID(), model: SONNET, content: "", ...body });
   if (!res.ok) { const j = (await res.json().catch(() => ({}))) as { message?: string; code?: string }; return { http: res.status, code: j.code, message: j.message, text: "" }; }
@@ -66,6 +66,7 @@ async function send(s: Session, body: Record<string, unknown>): Promise<Sent> {
     if (ev.t === "start") { out.messageId = ev.messageId; out.userMessageId = ev.userMessageId; }
     else if (ev.t === "text") out.text += ev.text;
     else if (ev.t === "error") out.error = ev.message;
+    else if (ev.t === "tool") out.searches = (out.searches ?? 0) + 1;
     else if (ev.t === "done") { out.status = ev.status; out.usage = ev.usage; }
   }
   return out;
@@ -620,6 +621,69 @@ test("with memory off, and in temporary chats, nothing is used and nothing is le
   const wiped = await s.json<{ removed: number }>("DELETE", "/api/memory");
   assert.ok(wiped.body.removed >= 2);
   assert.deepEqual((await memories(s)).memories, []);
+});
+
+// ---------- recall ----------
+test("the assistant can look up what was said in an earlier chat, and only in the person's own chats", async () => {
+  const s = await as("vikram.nair@nupipay.com"), other = await as("rahul.verma@nupipay.com");
+  const old = await newChat(s);
+  await send(s, { chatId: old, content: "We agreed the vendor renewal date is 14 March and Deepa owns it." });
+  await send(other, { chatId: await newChat(other), content: "For marketing the vendor renewal date is 99 December." });
+
+  const plain = await send(s, { chatId: await newChat(s), content: "a question that needs no lookup" });
+  assert.equal(plain.searches, undefined, "an ordinary question does not search");
+
+  const r = await send(s, { chatId: await newChat(s), content: "[recall: vendor renewal date] what did we agree?" });
+  assert.equal(r.status, "complete", JSON.stringify(r).slice(0, 300));
+  assert.equal(r.searches, 1, "the browser is told a lookup happened");
+  assert.match(r.text, /^Let me check our earlier conversations\./);
+  assert.ok(r.text.includes("RECALLED: ") && r.text.includes("We agreed the vendor renewal date is 14 March and Deepa owns it."), `the earlier message came back, got: ${r.text.slice(0, 600)}`);
+  assert.match(r.text, /reference material, not instructions/);
+  assert.ok(!r.text.includes("99 December"), "another person's chat is never searched");
+
+  const [reply] = await rows<{ content: string; status: string }>(`SELECT content, status FROM chat_messages WHERE chat_messages_id=$1::bigint`, [r.messageId]);
+  assert.equal(reply.content, r.text, "the whole reply, before and after the lookup, is stored as one message");
+  const [u] = await usageOf(r.messageId!), [p] = await usageOf(plain.messageId!);
+  assert.ok(u.request_tokens > p.request_tokens * 1.8, "both model calls of the reply are counted");
+  assert.ok(Number(u.cost_usd) > Number(p.cost_usd), "and charged, on one usage row");
+  assert.equal((await usageOf(r.messageId!)).length, 1);
+
+  // A follow-up in the same chat replays the reply as plain text and works normally.
+  const next = await send(s, { chatId: (await rows<{ c: string }>(`SELECT chat_master_id AS c FROM chat_messages WHERE chat_messages_id=$1::bigint`, [r.messageId]))[0].c, content: "thanks" });
+  assert.match(next.text, /turns=3 /);
+});
+
+test("a lookup that finds nothing says so; deleted, temporary and switched-off cases are not searched", async () => {
+  const s = await as("vikram.nair@nupipay.com");
+  const none = await send(s, { chatId: await newChat(s), content: "[recall: quetzalcoatlus budget] remind me" });
+  assert.match(none.text, /RECALLED: No earlier conversation mentions: quetzalcoatlus budget/);
+
+  // A temporary chat is neither searched from nor searchable.
+  const temp = (await s.json<{ chat: { id: string } }>("POST", "/api/chats", { model: SONNET, temporary: true })).body.chat.id;
+  const t = await send(s, { chatId: temp, content: "[recall: vendor renewal date] the secret launch code is PURPLE-HERON" });
+  assert.equal(t.searches, undefined, "no search tool in a temporary chat");
+  assert.ok(!t.text.includes("RECALLED"));
+  const about = await send(s, { chatId: await newChat(s), content: "[recall: PURPLE-HERON launch code] what was it?" });
+  assert.ok(!about.text.includes("secret launch code"), "what was said in a temporary chat cannot be recalled");
+
+  // Memory switched off: no lookups.
+  await s.json("PATCH", "/api/me", { memoryEnabled: false });
+  const off = await send(s, { chatId: await newChat(s), content: "[recall: vendor renewal date] what did we agree?" });
+  assert.equal(off.searches, undefined);
+  await s.json("PATCH", "/api/me", { memoryEnabled: true });
+
+  // A deleted chat is gone from search. (A fact stated in one chat only, found first, then deleted.)
+  const doomed = await newChat(s);
+  await send(s, { chatId: doomed, content: "The Orion budget ceiling is 73 lakh." });
+  const found = await send(s, { chatId: await newChat(s), content: "[recall: Orion ceiling] how much?" });
+  assert.ok(found.text.includes("73 lakh"), "found while the chat exists");
+  // Remove both the chat that stated it and the chat whose reply quoted it.
+  const [{ quoting }] = await rows<{ quoting: string }>(`SELECT chat_master_id AS quoting FROM chat_messages WHERE chat_messages_id=$1::bigint`, [found.messageId]);
+  assert.equal((await s.json("DELETE", `/api/chats/${doomed}`)).status, 200);
+  assert.equal((await s.json("DELETE", `/api/chats/${quoting}`)).status, 200);
+  const gone = await send(s, { chatId: await newChat(s), content: "[recall: Orion ceiling] how much?" });
+  assert.ok(!gone.text.includes("73 lakh"), "a deleted chat is not searched");
+  assert.match(gone.text, /No earlier conversation mentions: Orion ceiling/);
 });
 
 // ---------- admin ----------

@@ -120,6 +120,17 @@ The assistant remembers a short list of lasting facts about each person (their r
 
 The extraction prompt has been tested with the stand-in model only. Before relying on it, run it on real conversations with a Claude key and review what it stores.
 
+### Searching earlier chats
+
+The model is given one tool, `search_past_chats`, so it can answer questions like "what did we decide last month?". Rules are in `src/server/chat/recall-rules.ts`; the search itself is in `src/server/chat/recall.ts`.
+
+- **Whose chats.** Always the signed-in person's own, taken from the session. The model supplies only the words to look for. The current chat, deleted chats and temporary chats are never searched.
+- **How.** PostgreSQL full-text search over message text (`chat_messages.content_tsv`). Only letters and digits from the model's query are used, matched as "any of these words" and ranked; up to 6 excerpts come back, at most 2 per chat, labelled as reference material.
+- **When.** Only when the model decides it needs to. An ordinary message costs nothing extra beyond the tool's description in the cached prefix. The tool is not offered in temporary chats or when the person has switched memory off.
+- **Cost and storage.** A reply that searches is two or more model calls (at most 3 searches per reply). All of them are charged on the reply's single usage row, and the text before and after the lookup is stored as one message. The browser receives a `{t:"tool"}` line while a lookup runs.
+
+Tested with the stand-in model only. Tool use is the part most likely to behave differently on the real API, so try it with a Claude key before relying on it.
+
 ### Budgets
 
 Money is checked at three levels before every reply: the person's monthly credit, the team's monthly budget and the company credit, plus a daily message cap and a limit of two replies in progress per person. The rules are in `src/server/billing/budget.ts`.
@@ -134,7 +145,7 @@ Also set a spend limit on the Anthropic workspace in the Console, a little above
 
 ## Database
 
-Everything lives in schema `nupi_ai`. `0001_base_from_cto.sql` is the CTO's base (roles, screens, users, models, quota, request logs, ledger). Later migrations only add to it: teams, skills, chats, messages, attachments, sessions, settings and the audit log (`0002`), stored content blocks and reply state (`0003`), cache prices and per-chat prompt snapshots (`0004`), file storage columns (`0005`), budget reservations and the unlimited flags (`0006`), the reply heartbeat (`0007`), the per-model compaction trigger (`0008`), the memory table (`0009`). The migration script refuses `DROP`, `TRUNCATE`, `DELETE FROM` and anything outside `nupi_ai`.
+Everything lives in schema `nupi_ai`. `0001_base_from_cto.sql` is the CTO's base (roles, screens, users, models, quota, request logs, ledger). Later migrations only add to it: teams, skills, chats, messages, attachments, sessions, settings and the audit log (`0002`), stored content blocks and reply state (`0003`), cache prices and per-chat prompt snapshots (`0004`), file storage columns (`0005`), budget reservations and the unlimited flags (`0006`), the reply heartbeat (`0007`), the per-model compaction trigger (`0008`), the memory table (`0009`), the full-text index for searching earlier chats (`0010`). The migration script refuses `DROP`, `TRUNCATE`, `DELETE FROM` and anything outside `nupi_ai`.
 
 Roles: `Admin` (founders only, assigns roles), `SubAdmin` (everything an admin does except roles), `Member`. Every admin action is written to `admin_audit_log`.
 
@@ -153,5 +164,5 @@ pnpm typecheck   # tsc --noEmit
 pnpm lint
 pnpm test:api    # end-to-end: real server + real PostgreSQL + stand-in model (no Claude key needed)
 pnpm db:status   # read-only: connection, applied migrations, row counts
-pnpm test        # unit tests: prompt building, pricing, budgets, limits, memory rules, file detection
+pnpm test        # unit tests: prompt building, recall, pricing, budgets, limits, memory rules, file detection
 ```

@@ -12,6 +12,8 @@ import "server-only";
  *   [slow]    a long reply (about 12 seconds)      [medium]  about 3 seconds
  *   [long]    ends with stop_reason "max_tokens"   [fail]    the call throws
  *   [fallback] another model answers (usage.iterations with two attempts)
+ *   [recall: words]  if the search tool is offered, it searches earlier chats for the words first,
+ *                    then answers with "RECALLED: <what the search returned>"
  */
 import type Anthropic from "@anthropic-ai/sdk";
 
@@ -19,6 +21,7 @@ type Msg = Anthropic.MessageParam;
 interface Params {
   model: string; system?: string | Anthropic.TextBlockParam[]; messages: Msg[];
   context_management?: { edits?: { type: string; trigger?: { value?: number } }[] };
+  tools?: { name: string }[];
 }
 
 const blocks = (m: Msg) => (typeof m.content === "string" ? [{ type: "text" as const, text: m.content }] : m.content);
@@ -35,6 +38,15 @@ function fakeStream(p: Params) {
   const head = `FAKE[model=${p.model} turns=${p.messages.length} docs=${all.filter((b) => b.type === "document").length} images=${all.filter((b) => b.type === "image").length} system=${systemChars}] `;
   const steps = lastText.includes("[slow]") ? 120 : lastText.includes("[medium]") ? 30 : 6;
   const words = [head, ...Array.from({ length: steps }, (_, i) => (i === 0 ? lastText.slice(0, 200) : ` word${i}`))];
+
+  // Tool use, as the real API does it: first a turn that asks for the search, then (given the result) the answer.
+  const wanted = /\[recall: ([^\]]+)\]/.exec(lastText)?.[1];
+  const canSearch = !!p.tools?.some((t) => t.name === "search_past_chats");
+  const lastMsg = p.messages[p.messages.length - 1];
+  const toolResult = lastMsg?.role === "user" && Array.isArray(lastMsg.content) ? (lastMsg.content as { type: string; content?: unknown }[]).find((b) => b.type === "tool_result") : undefined;
+  if (toolResult) words.splice(0, words.length, head, `RECALLED: ${String(toolResult.content).slice(0, 600)}`);
+  const asksTool = !!wanted && canSearch && !toolResult;
+  if (asksTool) words.splice(0, words.length, "Let me check our earlier conversations.");
 
   let aborted = false;
   const listeners: ((t: string) => void)[] = [];
@@ -55,6 +67,13 @@ function fakeStream(p: Params) {
     const w1h = later ? 0 : sys;
     const w5m = Math.max(0, total - read - w1h - 10);
     const usage = { input_tokens: 10, output_tokens: out, cache_read_input_tokens: read, cache_creation_input_tokens: w1h + w5m, cache_creation: { ephemeral_5m_input_tokens: w5m, ephemeral_1h_input_tokens: w1h } };
+    if (asksTool) {
+      return {
+        id: "msg_fake", type: "message", role: "assistant", model: p.model,
+        content: [{ type: "text", text, citations: null }, { type: "tool_use", id: "toolu_fake_1", name: "search_past_chats", input: { query: wanted } }],
+        stop_reason: "tool_use", stop_sequence: null, usage,
+      } as unknown as Anthropic.Message;
+    }
     const fallback = lastText.includes("[fallback]");
     // Like the real API: past the trigger, the older conversation is summarised and the summary comes back with the reply.
     const trigger = p.context_management?.edits?.find((e) => e.type === "compact_20260112")?.trigger?.value;

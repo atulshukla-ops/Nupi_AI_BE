@@ -22,7 +22,8 @@
  *   regenerate       = answer the last user message again
  *   fileIds          = files already uploaded through POST /api/files; the server reads them from its own storage
  *
- * Streams NDJSON: {t:"start",messageId,userMessageId} · {t:"text",text} · {t:"done",usage,status,stopReason} · {t:"error",message,code}
+ * Streams NDJSON: {t:"start",messageId,userMessageId} · {t:"text",text} · {t:"tool",name} · {t:"done",usage,status,stopReason} · {t:"error",message,code}
+ *   "tool" is sent when the model looks something up in the person's earlier chats before answering.
  */
 import Anthropic from "@anthropic-ai/sdk";
 import { anthropic } from "@/server/anthropic";
@@ -30,12 +31,14 @@ import { requireApproved, errorResponse, HttpError } from "@/server/auth";
 import { q, one, withTransaction } from "@/server/db";
 import { chatPromptSnapshot, companySettings, deleteMessagesFrom, findReplyByRequestId, finishReply, insertMessage, listHistory, loadChat, loadSkillFor } from "@/server/repo";
 import { checkAndEstimate, holdReservation } from "@/server/billing/reserve";
-import { attemptsFromApi, costUsd as costOf, estimatedUsage, priceAttempts, pricesFromRow, promptTokens, type Prices, type TokenUsage } from "@/server/billing/pricing";
+import { attemptsFromApi, costUsd as costOf, estimatedUsage, priceAttempts, pricesFromRow, promptTokens, type Attempt, type Prices, type TokenUsage } from "@/server/billing/pricing";
 import { chatSend, parseBody } from "@/server/schemas";
 import { generationSlot, rateLimit, trackGeneration, untrackGeneration } from "@/server/guard";
 import { buildUserBlocks, COMPACTION_INSTRUCTIONS, fileRefIds, replyStatus, toMessages, type StoredBlock } from "@/server/chat/prompt";
 import { attachFiles, resolveFileBlocks } from "@/server/files/service";
 import { memorySnapshot } from "@/server/memory/store";
+import { searchPastChats } from "@/server/chat/recall";
+import { MAX_TOOL_ROUNDS, RECALL_TOOL, RECALL_TOOL_NAME } from "@/server/chat/recall-rules";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -174,7 +177,11 @@ export async function POST(req: Request) {
           // The conversation from the database, exactly as stored, with each file turned into model input.
           const rows = await listHistory(chat.id);
           messages = toMessages(rows, await resolveFileBlocks(me.id, fileRefIds(rows)));
-          const common = { model: model.model_code, max_tokens: 16000, system: system.length ? system : undefined, messages, cache_control: { type: "ephemeral" as const } };
+          // The model may look things up in the person's earlier chats. Like memory, this is off in a temporary chat
+          // and when the person has switched memory off. The tool list never changes within a chat (it is part of the cached prefix).
+          const recall = !chat.temporary && (me.memoryEnabled ?? true);
+          let convo: Anthropic.MessageParam[] = messages;
+          const attempts: Attempt[] = [];
           const onText = (text: string) => { acc += text; send({ t: "text", text }); };
           // Optional features, each behind its own beta flag:
           //  - fallback: another model answers when this one declines (not offered for Haiku)
@@ -182,6 +189,8 @@ export async function POST(req: Request) {
           const fallback = model.model_code !== "claude-haiku-5-5";
           const compact = model.compaction_trigger;
           let final: Anthropic.Message | Anthropic.Beta.BetaMessage;
+          for (let round = 0; ; round++) {
+          const common = { model: model.model_code, max_tokens: 16000, system: system.length ? system : undefined, messages: convo, cache_control: { type: "ephemeral" as const }, ...(recall ? { tools: [RECALL_TOOL] } : {}) };
           if (!fallback && !compact) {
             const s = client.messages.stream(common);
             abort.signal.addEventListener("abort", () => s.abort(), { once: true });
@@ -198,11 +207,27 @@ export async function POST(req: Request) {
             s.on("text", onText);
             final = await s.finalMessage();
           }
+          attempts.push(...attemptsFromApi(final));
+          // The model asked to search earlier chats: run the search for the signed-in person and let it continue.
+          const calls = (final.content as { type: string; id?: string; name?: string; input?: unknown }[]).filter((b) => b.type === "tool_use");
+          if (final.stop_reason !== "tool_use" || !calls.length || round >= MAX_TOOL_ROUNDS || abort.signal.aborted) break;
+          send({ t: "tool", name: RECALL_TOOL_NAME });
+          const results = await Promise.all(calls.map(async (c) => {
+            const query = c.name === RECALL_TOOL_NAME && typeof (c.input as { query?: unknown })?.query === "string" ? (c.input as { query: string }).query : null;
+            if (query === null) return { type: "tool_result" as const, tool_use_id: c.id!, content: "That tool is not available.", is_error: true };
+            try { return { type: "tool_result" as const, tool_use_id: c.id!, content: await searchPastChats(me.id, chat.id, query) }; }
+            catch (e) { console.error("searching past chats failed", e); return { type: "tool_result" as const, tool_use_id: c.id!, content: "The search failed. Tell the person you could not look it up.", is_error: true }; }
+          }));
+          // The model's own turn goes back exactly as it was returned, followed by every result in one message.
+          convo = [...convo, { role: "assistant", content: final.content as unknown as Anthropic.ContentBlockParam[] }, { role: "user", content: results }];
+          if (acc && !/\n\n$/.test(acc)) onText("\n\n");
+          }
           summary = ((final.content as { type: string }[]).find((b) => b.type === "compaction") as StoredBlock | undefined) ?? null;
           stopReason = final.stop_reason;
           if (final.stop_reason === "refusal") onText("\n\n_I can't help with that request._");
           // One price per attempt: when a fallback model took over, its tokens are billed at its own prices.
-          const billed = priceAttempts(attemptsFromApi(final), await modelPrices(), prices);
+          // A reply that searched first is several model calls; all of them are charged.
+          const billed = priceAttempts(attempts, await modelPrices(), prices);
           usage = billed.usage; realCost = billed.costUsd; servedModel = final.model; unpriced = billed.unpriced.length > 0;
           if (unpriced) console.error("no price row for model(s)", billed.unpriced, "- billed at the requested model's prices");
         } catch (err) {
