@@ -19,6 +19,7 @@ cp .env.example .env.local   # then fill it in
 pnpm db:migrate              # applies db/migrations/*.sql once each (additive only)
 pnpm db:seed                 # roles, models and prices, teams, skills, settings, admins
 pnpm dev                     # http://localhost:4000
+pnpm worker                  # second process: closes budget reservations of requests that died
 ```
 
 `GET http://localhost:4000/api/health` returns `{ "ok": true }` when the service can reach the database.
@@ -52,7 +53,7 @@ The browser never calls this service directly. It calls `/api/...` on the fronte
 | Chats | `POST /api/chats`, `PATCH/DELETE /api/chats/{id}`, `DELETE /api/chats/{id}/messages?from=`, `PATCH /api/messages/{id}` |
 | Sending a message | `POST /api/chat` (streams NDJSON) |
 | Files | `GET/POST /api/files`, `DELETE /api/files/{id}` |
-| Admin | `GET /api/admin/users`, `PATCH/DELETE /api/admin/users/{id}`, `PATCH /api/admin/settings`, `PATCH /api/admin/types/{type}`, `POST /api/admin/skills`, `PATCH/DELETE /api/admin/skills/{id}` |
+| Admin | `GET /api/admin/models`, `PATCH /api/admin/models/{code}`, `GET /api/admin/users`, `PATCH/DELETE /api/admin/users/{id}`, `PATCH /api/admin/settings`, `PATCH /api/admin/types/{type}`, `POST /api/admin/skills`, `PATCH/DELETE /api/admin/skills/{id}` |
 
 Authentication is the `nupi_session` httpOnly cookie. Errors are `{ "message": "...", "code": "..." }`.
 
@@ -76,9 +77,21 @@ Cost is computed in `src/server/billing/pricing.ts` from the usage the API repor
 
 A team prompt edit stores the previous and new text in `admin_audit_log.details`, which is the prompt history.
 
+### Budgets
+
+Money is checked at three levels before every reply: the person's monthly credit, the team's monthly budget and the company credit, plus a daily message cap and a limit of two replies in progress per person. The rules are in `src/server/billing/budget.ts`.
+
+- **Zero means zero.** A credit or budget of 0 allows no spending. "No limit" is an explicit flag (`user_token_quota.is_unlimited`, `user_type_master.is_unlimited`), set with the admin action `unlimited` or `budgetUnlimited`. Setting an amount switches the flag off. Migration `0006` marks everyone who had 0 before as unlimited so nothing changes on the day it runs; review them afterwards.
+- **Reservations.** Before the model is called, the estimated cost is written to `ai_request_logs` with status `reserved`, inside a transaction that locks the person's quota row. Spend is summed from that table, so parallel requests see each other and a budget can be overshot by at most one request. When the reply ends the same row gets the real tokens and cost; when nothing was generated it is released at no charge.
+- **Requests that die.** A reservation left open for 10 minutes is closed by `pnpm worker` (and for the sender on their next message): the prompt is charged at the uncached price, the row is marked `estimated` and the reply `interrupted`.
+- **Fallback models.** When a fallback model answers, each attempt is billed at the prices of the model that ran it (`usage.iterations`). A model with no row in `ai_model_master` is billed like the requested model and the row is marked `estimated`; add the model with `PATCH /api/admin/models/{code}` after inserting it.
+- **Periods.** "This month" and "today" start at midnight in `BUSINESS_TZ` (default `Asia/Kolkata`), whatever clock the database server uses.
+
+Also set a spend limit on the Anthropic workspace in the Console, a little above the company credit. It is the backstop if this accounting ever fails.
+
 ## Database
 
-Everything lives in schema `nupi_ai`. `0001_base_from_cto.sql` is the CTO's base (roles, screens, users, models, quota, request logs, ledger). Later migrations only add to it: teams, skills, chats, messages, attachments, sessions, settings and the audit log (`0002`), stored content blocks and reply state (`0003`), cache prices and per-chat prompt snapshots (`0004`), file storage columns (`0005`). The migration script refuses `DROP`, `TRUNCATE`, `DELETE FROM` and anything outside `nupi_ai`.
+Everything lives in schema `nupi_ai`. `0001_base_from_cto.sql` is the CTO's base (roles, screens, users, models, quota, request logs, ledger). Later migrations only add to it: teams, skills, chats, messages, attachments, sessions, settings and the audit log (`0002`), stored content blocks and reply state (`0003`), cache prices and per-chat prompt snapshots (`0004`), file storage columns (`0005`), budget reservations and the unlimited flags (`0006`). The migration script refuses `DROP`, `TRUNCATE`, `DELETE FROM` and anything outside `nupi_ai`.
 
 Roles: `Admin` (founders only, assigns roles), `SubAdmin` (everything an admin does except roles), `Member`. Every admin action is written to `admin_audit_log`.
 
@@ -87,5 +100,5 @@ Roles: `Admin` (founders only, assigns roles), `SubAdmin` (everything an admin d
 ```bash
 pnpm typecheck   # tsc --noEmit
 pnpm lint
-pnpm test        # unit tests: prompt building, pricing, file detection
+pnpm test        # unit tests: prompt building, pricing, budgets, file detection
 ```

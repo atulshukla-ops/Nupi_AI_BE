@@ -38,7 +38,7 @@ export async function PATCH(req: Request, { params }: Ctx) {
         const remaining = await teamRemaining(id);
         if (credit > remaining + 1e-6) throw new HttpError(400, `Only $${remaining.toFixed(0)} of the team budget is left to assign`);
         await q(`UPDATE users_master SET approval_status='approved', approved_by=$2::bigint, approved_on=now(), ${stamp} WHERE users_master_id=$1::bigint`, [id, me.id]);
-        await q(`UPDATE user_token_quota SET quota_usd=$2, ${stamp} WHERE users_master_id=$1::bigint AND is_deleted=false`, [id, credit]);
+        await q(`UPDATE user_token_quota SET quota_usd=$2, is_unlimited=false, ${stamp} WHERE users_master_id=$1::bigint AND is_deleted=false`, [id, credit]);
         await q(`INSERT INTO token_ledger (users_master_id, transaction_type, opening_balance, debit, credit, closing_balance, remarks, amount_usd, created_by, created_on) VALUES ($1::bigint,'Credit',0,0,0,0,'Monthly credit assigned at approval',$2,$3::bigint,now())`, [id, credit, me.id]);
         break;
       }
@@ -60,10 +60,13 @@ export async function PATCH(req: Request, { params }: Ctx) {
         const remaining = await teamRemaining(id);
         if (credit > remaining + 1e-6) throw new HttpError(400, `Only $${remaining.toFixed(0)} of the team budget is left to assign`);
         const prev = t.creditBudgetUsd;
-        await q(`UPDATE user_token_quota SET quota_usd=$2, ${stamp} WHERE users_master_id=$1::bigint AND is_deleted=false`, [id, credit]);
+        await q(`UPDATE user_token_quota SET quota_usd=$2, is_unlimited=false, ${stamp} WHERE users_master_id=$1::bigint AND is_deleted=false`, [id, credit]);
         await q(`INSERT INTO token_ledger (users_master_id, transaction_type, opening_balance, debit, credit, closing_balance, remarks, amount_usd, created_by, created_on) VALUES ($1::bigint,$4,0,0,0,0,'Credit changed by admin',$2,$3::bigint,now())`, [id, Math.abs(credit - prev), me.id, credit >= prev ? "Credit" : "Debit"]);
         break;
       }
+      case "unlimited":
+        await q(`UPDATE user_token_quota SET is_unlimited=$2, ${stamp} WHERE users_master_id=$1::bigint AND is_deleted=false`, [id, b.value]);
+        break;
       case "role": {
         const role = b.value === "admin" ? "Admin" : b.value === "subadmin" ? "SubAdmin" : "Member";
         if (role === "Admin" && t.type !== "founder") throw new HttpError(400, "Only a Founder can be an admin");

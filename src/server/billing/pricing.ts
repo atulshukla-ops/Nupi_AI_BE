@@ -75,3 +75,32 @@ export function pricesFromRow(r: { input_price_per_1m: string; output_price_per_
     longPromptThreshold: r.long_prompt_threshold, longPromptMultiplier: Number(r.long_prompt_multiplier) || 1,
   };
 }
+
+/** One model call inside a request: the main attempt, or a fallback model that took over. */
+export interface Attempt { model: string; usage: TokenUsage }
+
+/**
+ * Prices each attempt at the prices of the model that ran it and adds them up.
+ * A model missing from the price table is priced like the requested model and
+ * reported in `unpriced`, so the row can be flagged instead of silently guessed.
+ */
+export function priceAttempts(attempts: Attempt[], priceOf: (model: string) => Prices | undefined, requested: Prices): { costUsd: number; usage: TokenUsage; unpriced: string[] } {
+  const total: TokenUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 };
+  const unpriced: string[] = [];
+  let cost = 0;
+  for (const a of attempts) {
+    const p = priceOf(a.model);
+    if (!p && !unpriced.includes(a.model)) unpriced.push(a.model);
+    cost += costUsd(a.usage, p ?? requested);
+    total.input += a.usage.input; total.output += a.usage.output; total.cacheRead += a.usage.cacheRead; total.cacheWrite5m += a.usage.cacheWrite5m; total.cacheWrite1h += a.usage.cacheWrite1h;
+  }
+  return { costUsd: cost, usage: total, unpriced };
+}
+
+/** The attempts of a response: every entry of usage.iterations that carries tokens, or the top-level usage. */
+export function attemptsFromApi(final: { model: string; usage: ApiUsage & { iterations?: unknown } }): Attempt[] {
+  const its = Array.isArray(final.usage.iterations) ? (final.usage.iterations as (Partial<ApiUsage> & { model?: string })[]) : [];
+  const counted = its.filter((i): i is ApiUsage & { model?: string } => typeof i.input_tokens === "number" && typeof i.output_tokens === "number");
+  if (!counted.length) return [{ model: final.model, usage: usageFromApi(final.usage) }];
+  return counted.map((i) => ({ model: i.model ?? final.model, usage: usageFromApi(i) }));
+}

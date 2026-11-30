@@ -6,19 +6,22 @@ import "server-only";
  */
 import { q, one, withTransaction } from "./db";
 import type { HistoryRow, StoredBlock } from "./chat/prompt";
+import { MONTH_START } from "./billing/period";
+import { settle, type Settlement } from "./billing/reserve";
 import type { Chat, Message, ModelId, Skill, TypeSettings, UsageEntry, User, UserType } from "@/shared/types";
 
 export interface UserRow {
   users_master_id: string; email: string; full_name: string | null; avatar_url: string | null; job_title: string | null; phone: string | null;
   access_reason: string | null; type_code: UserType | null; approval_status: User["status"]; is_active: boolean; credits_paused: boolean;
   personal_instructions: string; tour_done: boolean; created_on: Date; last_active_on: Date | null; is_deleted: boolean;
-  quota_usd: string | null; roles: string[] | null;
+  quota_usd: string | null; quota_unlimited: boolean | null; roles: string[] | null;
 }
 
 const USER_SQL = `
   SELECT u.users_master_id, u.email, u.full_name, u.avatar_url, u.job_title, u.phone, u.access_reason, t.type_code,
          u.approval_status, u.is_active, u.credits_paused, u.personal_instructions, u.tour_done, u.created_on, u.last_active_on, u.is_deleted,
          (SELECT quota_usd FROM user_token_quota k WHERE k.users_master_id=u.users_master_id AND k.is_deleted=false LIMIT 1) AS quota_usd,
+         (SELECT is_unlimited FROM user_token_quota k WHERE k.users_master_id=u.users_master_id AND k.is_deleted=false LIMIT 1) AS quota_unlimited,
          (SELECT array_agg(r.role_name) FROM user_role_mapping m JOIN role_master r ON r.role_master_id=m.role_master_id
             WHERE m.users_master_id=u.users_master_id AND m.is_deleted=false AND r.is_deleted=false) AS roles
   FROM users_master u LEFT JOIN user_type_master t ON t.user_type_master_id=u.user_type_master_id`;
@@ -37,6 +40,7 @@ export function toUser(r: UserRow): User {
     status: r.approval_status,
     active: r.is_active,
     creditBudgetUsd: Number(r.quota_usd ?? 0),
+    creditUnlimited: r.quota_unlimited ?? false,
     creditsPaused: r.credits_paused,
     isAdmin: roles.includes("Admin") && r.type_code === "founder",
     isSubAdmin: roles.includes("SubAdmin"),
@@ -66,8 +70,8 @@ export async function setCompanySetting(key: string, value: string, by: string) 
 }
 
 export async function typeSettings(): Promise<Record<UserType, TypeSettings>> {
-  const types = await q<{ type_code: UserType; system_prompt: string; model_code: string | null; monthly_budget_usd: string }>(
-    `SELECT t.type_code, t.system_prompt, m.model_code, t.monthly_budget_usd FROM user_type_master t LEFT JOIN ai_model_master m ON m.ai_model_master_id=t.default_model_id WHERE t.is_deleted=false`);
+  const types = await q<{ type_code: UserType; system_prompt: string; model_code: string | null; monthly_budget_usd: string; is_unlimited: boolean }>(
+    `SELECT t.type_code, t.system_prompt, m.model_code, t.monthly_budget_usd, t.is_unlimited FROM user_type_master t LEFT JOIN ai_model_master m ON m.ai_model_master_id=t.default_model_id WHERE t.is_deleted=false`);
   const skills = await q<{ skill_master_id: string; type_code: UserType; slug: string; skill_name: string; description: string | null; prompt_template: string; icon: string | null; is_enabled: boolean }>(
     `SELECT s.skill_master_id, t.type_code, s.slug, s.skill_name, s.description, s.prompt_template, s.icon, s.is_enabled
      FROM skill_master s JOIN user_type_master t ON t.user_type_master_id=s.user_type_master_id WHERE s.is_deleted=false ORDER BY s.sort_order, s.skill_master_id`);
@@ -75,6 +79,7 @@ export async function typeSettings(): Promise<Record<UserType, TypeSettings>> {
   for (const t of types) {
     out[t.type_code] = {
       monthlyBudgetUsd: Number(t.monthly_budget_usd),
+      budgetUnlimited: t.is_unlimited,
       systemPrompt: t.system_prompt,
       defaultModel: (t.model_code ?? "claude-sonnet-5-5") as ModelId,
       maxReplyLength: "medium",
@@ -187,49 +192,26 @@ export const toUsage = (r: UsageRow): UsageEntry =>
 
 const USAGE_SQL = `SELECT l.ai_request_logs_id, t.type_code, l.users_master_id, m.model_code, l.request_tokens, l.response_tokens, l.cost_usd, l.created_on
   FROM ai_request_logs l JOIN ai_model_master m ON m.ai_model_master_id=l.ai_model_master_id LEFT JOIN user_type_master t ON t.user_type_master_id=l.user_type_master_id
-  WHERE l.is_deleted=false AND l.log_date >= date_trunc('month', now())::date`;
+  WHERE l.is_deleted=false AND l.status<>'reserved' AND l.log_date >= ${MONTH_START}`;
 export const monthUsageAll = async () => (await q<UsageRow>(`${USAGE_SQL} ORDER BY l.created_on`)).map(toUsage);
 export const monthUsageFor = async (userId: string) => (await q<UsageRow>(`${USAGE_SQL} AND l.users_master_id=$1::bigint ORDER BY l.created_on`, [userId])).map(toUsage);
 
-export async function spendSnapshot(userId: string, type: UserType) {
-  const r = await one<{ user_usd: string; team_usd: string; company_usd: string; today_msgs: string }>(`
-    SELECT
-      COALESCE((SELECT sum(cost_usd) FROM ai_request_logs WHERE users_master_id=$1::bigint AND is_deleted=false AND log_date >= date_trunc('month', now())::date),0) AS user_usd,
-      COALESCE((SELECT sum(l.cost_usd) FROM ai_request_logs l JOIN user_type_master t ON t.user_type_master_id=l.user_type_master_id WHERE t.type_code=$2 AND l.is_deleted=false AND l.log_date >= date_trunc('month', now())::date),0) AS team_usd,
-      COALESCE((SELECT sum(cost_usd) FROM ai_request_logs WHERE is_deleted=false AND log_date >= date_trunc('month', now())::date),0) AS company_usd,
-      (SELECT count(*) FROM chat_messages m JOIN chat_master c ON c.chat_master_id=m.chat_master_id WHERE c.users_master_id=$1::bigint AND m.role='user' AND m.is_deleted=false AND m.created_on >= date_trunc('day', now())) AS today_msgs`,
-    [userId, type]);
-  return { userUsd: Number(r!.user_usd), teamUsd: Number(r!.team_usd), companyUsd: Number(r!.company_usd), todayMessages: Number(r!.today_msgs) };
-}
+export { spendSnapshot } from "./billing/reserve";
 
 export interface ReplyOutcome { messageId: string; content: string; status: "complete" | "stopped" | "truncated" | "error"; stopReason: string | null }
-export interface UsageRecord { userId: string; type: UserType; model: string;
-  /** The whole prompt: uncached input + cache read + cache written. */
-  inputTokens: number; outputTokens: number; cacheRead: number; cacheWrite5m: number; cacheWrite1h: number; costUsd: number; startedAt: Date; status: string }
 
 /**
- * Finishes a reply: saves its text and state and, when anything was generated,
- * the usage, quota and ledger rows. One transaction, so a reply is never saved
- * without its charge or charged without being saved.
- * The prompt and reply text are not copied into ai_request_logs; chat_messages already holds them.
+ * Finishes a reply: saves its text and state and settles its budget
+ * reservation (the real charge, or a release when nothing was generated).
+ * One transaction, so a reply is never saved without its charge or charged
+ * without being saved. The prompt and reply text are not copied into
+ * ai_request_logs; chat_messages already holds them.
  */
-export async function finishReply(reply: ReplyOutcome, usage: UsageRecord | null) {
+export async function finishReply(reply: ReplyOutcome, charge: Omit<Settlement, "messageId" | "stopReason"> | null) {
   await withTransaction(async () => {
     await q(`UPDATE chat_messages SET content=$2, is_stopped=$3, status=$4, stop_reason=$5, modified_on=now() WHERE chat_messages_id=$1::bigint`,
       [reply.messageId, reply.content, reply.status === "stopped" || reply.status === "error", reply.status, reply.stopReason]);
-    if (!usage) return;
-    const a = usage;
-    const r = await one<{ ai_request_logs_id: string }>(`
-      INSERT INTO ai_request_logs (users_master_id, ai_model_master_id, user_type_master_id, chat_messages_id, request_payload, request_tokens, response_payload, response_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens, cost_usd, status, request_time, response_time, log_date, created_by, created_on)
-      VALUES ($1::bigint,(SELECT ai_model_master_id FROM ai_model_master WHERE model_code=$2 AND is_deleted=false),(SELECT user_type_master_id FROM user_type_master WHERE type_code=$3),$4::bigint,'',$5,NULL,$6,$7,$8,$9,$10,$11,$12,now(),current_date,$1::bigint,now()) RETURNING ai_request_logs_id`,
-      [a.userId, a.model, a.type, reply.messageId, a.inputTokens, a.outputTokens, a.cacheRead, a.cacheWrite5m, a.cacheWrite1h, a.costUsd, a.status, a.startedAt]);
-    const tokens = a.inputTokens + a.outputTokens;
-    // Quota + ledger (house-style bookkeeping; the authoritative spend is ai_request_logs).
-    const prev = await one<{ consumed_tokens: string }>(`UPDATE user_token_quota SET consumed_tokens=consumed_tokens+$2, consumed_usd=consumed_usd+$3, modified_on=now(), modified_by=$1::bigint WHERE users_master_id=$1::bigint AND is_deleted=false RETURNING consumed_tokens`, [a.userId, tokens, a.costUsd]);
-    const closing = Number(prev?.consumed_tokens ?? tokens);
-    await q(`INSERT INTO token_ledger (users_master_id, transaction_type, opening_balance, debit, credit, closing_balance, remarks, amount_usd, ai_request_logs_id, created_by, created_on)
-             VALUES ($1::bigint,'Debit',$2,$3,0,$4,$5,$6,$7::bigint,$1::bigint,now())`, [a.userId, closing - tokens, tokens, closing, `${a.model} reply`, a.costUsd, r!.ai_request_logs_id]);
-    await q(`UPDATE chat_messages SET request_tokens=$2, response_tokens=$3, cost_usd=$4 WHERE chat_messages_id=$1::bigint`, [reply.messageId, a.inputTokens, a.outputTokens, a.costUsd]);
+    await settle(reply.messageId, charge ? { ...charge, messageId: reply.messageId, stopReason: reply.stopReason } : null);
   });
 }
 

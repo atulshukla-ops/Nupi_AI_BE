@@ -55,8 +55,8 @@ async function main() {
   const types = (seed as { types: Record<string, { monthlyBudgetUsd: number; defaultModel: string; systemPrompt: string; skills: { slug: string; name: string; description: string; template: string; icon?: string; enabled: boolean }[] }> }).types;
   for (const code of USER_TYPE_ORDER) {
     const t = types[code]; const meta = USER_TYPES[code];
-    await c.query(`INSERT INTO user_type_master (type_code, type_name, mascot_name, system_prompt, default_model_id, monthly_budget_usd, created_by, created_on)
-      SELECT $1::varchar,$2::varchar,$3::varchar,$4::text,(SELECT ai_model_master_id FROM ai_model_master WHERE model_code=$5::varchar AND is_deleted=false),$6::numeric,$7::bigint,now()
+    await c.query(`INSERT INTO user_type_master (type_code, type_name, mascot_name, system_prompt, default_model_id, monthly_budget_usd, is_unlimited, created_by, created_on)
+      SELECT $1::varchar,$2::varchar,$3::varchar,$4::text,(SELECT ai_model_master_id FROM ai_model_master WHERE model_code=$5::varchar AND is_deleted=false),$6::numeric,($6::numeric = 0),$7::bigint,now()
       WHERE NOT EXISTS (SELECT 1 FROM user_type_master WHERE type_code=$1::varchar)`,
       [code, meta.label, meta.mascot, t.systemPrompt, t.defaultModel, process.env.SEED_TEAM_BUDGETS === "default" ? t.monthlyBudgetUsd : 0, SYSTEM]);
     let order = 0;
@@ -100,7 +100,7 @@ async function upsertUser(u: { email: string; fullName: string; type: string; st
     [u.email.toLowerCase(), u.fullName, u.jobTitle ?? null, u.phone ?? null, u.reason ?? null, u.type, u.status, u.active ?? true, SYSTEM]);
   const id = r.rows[0].users_master_id;
   await c.query(`INSERT INTO user_role_mapping (users_master_id, role_master_id, created_by, created_on) SELECT $1::bigint, role_master_id, $3::bigint, now() FROM role_master WHERE role_name=$2::varchar AND is_deleted=false`, [id, u.role, SYSTEM]);
-  await c.query(`INSERT INTO user_token_quota (users_master_id, total_quota, consumed_tokens, reset_frequency, quota_usd, period_start, created_by, created_on) VALUES ($1,0,0,'Monthly',$2,date_trunc('month', now())::date,$3,now())`, [id, u.credit, SYSTEM]);
+  await c.query(`INSERT INTO user_token_quota (users_master_id, total_quota, consumed_tokens, reset_frequency, quota_usd, is_unlimited, period_start, created_by, created_on) VALUES ($1,0,0,'Monthly',$2,($2::numeric = 0 AND $4::boolean),date_trunc('month', now())::date,$3,now())`, [id, u.credit, SYSTEM, u.role === "Admin"]);
   console.log(`user  ${u.email} (${u.type}, ${u.status}, ${u.role})`);
 }
 

@@ -36,6 +36,8 @@ export interface User {
   active: boolean;
   /** Monthly credit assigned by the admin at approval (USD). */
   creditBudgetUsd: number;
+  /** No personal limit. Explicit: a credit of 0 means no spending. */
+  creditUnlimited?: boolean;
   /** Admin can pause spending without removing access. */
   creditsPaused: boolean;
   /** Founder admin: full control, can assign roles. */
@@ -106,6 +108,8 @@ export interface Skill {
 export interface TypeSettings {
   /** Share of the company monthly credit reserved for this team (USD). */
   monthlyBudgetUsd: number;
+  /** No team limit. Explicit: a budget of 0 means no spending. */
+  budgetUnlimited?: boolean;
   systemPrompt: string;
   defaultModel: ModelId;
   maxReplyLength: "short" | "medium" | "long";

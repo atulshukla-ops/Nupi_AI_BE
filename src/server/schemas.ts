@@ -66,10 +66,13 @@ export const adminUserAction = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("active"), value: z.boolean() }),
   z.strictObject({ action: z.literal("pause"), value: z.boolean() }),
   z.strictObject({ action: z.literal("credit"), value: money }),
+  /** No personal limit at all. Setting an amount with "credit" or "approve" switches it off again. */
+  z.strictObject({ action: z.literal("unlimited"), value: z.boolean() }),
   z.strictObject({ action: z.literal("role"), value: z.enum(["member", "subadmin", "admin"]) }),
 ]);
 export const adminSettings = z.strictObject({ monthlyCreditUsd: money.optional(), dailyMessageCap: z.number().finite().min(1).max(100_000).optional() });
-export const adminTypePatch = z.object({ systemPrompt: z.string().max(100_000).optional(), defaultModel: modelCode.optional(), monthlyBudgetUsd: money.optional() });
+export const adminTypePatch = z.object({ systemPrompt: z.string().max(100_000).optional(), defaultModel: modelCode.optional(), monthlyBudgetUsd: money.optional(), budgetUnlimited: z.boolean().optional() });
+export const adminModelPatch = z.strictObject({ inputPricePer1M: money.optional(), outputPricePer1M: money.optional(), cacheReadPricePer1M: money.optional(), cacheWrite5mPricePer1M: money.optional(), cacheWrite1hPricePer1M: money.optional(), longPromptThreshold: z.number().int().min(1).nullable().optional(), longPromptMultiplier: z.number().min(1).max(100).optional(), founderOnly: z.boolean().optional(), isActive: z.boolean().optional() });
 const slug = z.string().min(1).max(100);
 const skillFields = { name: z.string().min(1).max(150), slug, description: z.string().max(500), template: z.string().min(1).max(50_000), icon: z.string().max(100), enabled: z.boolean() };
 export const skillCreate = z.object({ type: userType, name: skillFields.name, slug: skillFields.slug, description: skillFields.description.optional(), template: skillFields.template, icon: skillFields.icon.optional(), enabled: skillFields.enabled.optional() });

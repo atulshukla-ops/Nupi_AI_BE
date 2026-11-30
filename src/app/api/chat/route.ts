@@ -6,6 +6,9 @@
  *   company credit, daily message cap, model allowed for the team, the skill
  *   template, and the conversation history.
  *
+ * Money is held before the model is called (a reservation) and replaced by the
+ * real cost when the reply ends, so parallel requests cannot overshoot a budget.
+ *
  * Body (see `chatSend` in src/server/schemas.ts):
  *   { chatId, requestId, model, content, skillId?, fileIds?, replaceFrom?, regenerate? }
  *   content          = the user's own text; the skill template is applied here, never in the browser
@@ -20,8 +23,9 @@ import Anthropic from "@anthropic-ai/sdk";
 import { anthropic } from "@/server/anthropic";
 import { requireApproved, errorResponse, HttpError } from "@/server/auth";
 import { q, one, withTransaction } from "@/server/db";
-import { chatPromptSnapshot, companySettings, deleteMessagesFrom, findReplyByRequestId, finishReply, insertMessage, listHistory, loadChat, loadSkillFor, spendSnapshot } from "@/server/repo";
-import { costUsd as costOf, estimatedUsage, pricesFromRow, promptTokens, usageFromApi, type TokenUsage } from "@/server/billing/pricing";
+import { chatPromptSnapshot, companySettings, deleteMessagesFrom, findReplyByRequestId, finishReply, insertMessage, listHistory, loadChat, loadSkillFor } from "@/server/repo";
+import { checkAndEstimate, holdReservation } from "@/server/billing/reserve";
+import { attemptsFromApi, costUsd as costOf, estimatedUsage, priceAttempts, pricesFromRow, promptTokens, type Prices, type TokenUsage } from "@/server/billing/pricing";
 import { chatSend, parseBody } from "@/server/schemas";
 import { buildUserBlocks, fileRefIds, replyStatus, toMessages } from "@/server/chat/prompt";
 import { attachFiles, resolveFileBlocks } from "@/server/files/service";
@@ -60,23 +64,18 @@ export async function POST(req: Request) {
     if (!model) throw new HttpError(400, "Unknown model");
     if (model.founder_only && me.type !== "founder") throw new HttpError(403, "That model is not available for your team");
 
-    // ---- caps, all from the database ----
-    const [company, snap, team] = await Promise.all([
+    const [company, team] = await Promise.all([
       companySettings(),
-      spendSnapshot(me.id, me.type),
-      one<{ monthly_budget_usd: string; system_prompt: string }>(`SELECT monthly_budget_usd, system_prompt FROM user_type_master WHERE type_code=$1`, [me.type]),
+      one<{ system_prompt: string }>(`SELECT system_prompt FROM user_type_master WHERE type_code=$1`, [me.type]),
     ]);
-    if (me.creditsPaused) throw new HttpError(402, "Your credits are paused by an admin. Your chats are safe; ask an admin to resume.", "paused");
-    if (me.creditBudgetUsd > 0 && snap.userUsd >= me.creditBudgetUsd) throw new HttpError(402, `You have used your $${me.creditBudgetUsd} credit for this month. Ask an admin for more.`, "user-credit");
-    if (Number(team?.monthly_budget_usd ?? 0) > 0 && snap.teamUsd >= Number(team!.monthly_budget_usd)) throw new HttpError(402, "Your team's monthly budget is used up. Ask an admin to reallocate.", "team-budget");
-    if (snap.companyUsd >= company.monthlyCreditUsd) throw new HttpError(402, "The company's monthly credit is used up.", "company-credit");
-    // A new send adds one user message today; a regenerate does not.
-    if (snap.todayMessages + (body.regenerate ? 0 : 1) > company.dailyMessageCap) throw new HttpError(429, `You've reached today's limit of ${company.dailyMessageCap} messages. It resets at midnight.`, "daily-cap");
+    const prices = pricesFromRow(model);
 
     // ---- the user's turn, built and stored on the server ----
     let turn: { userMessageId: string; assistantId: string };
     try {
       turn = await withTransaction(async () => {
+        // ---- limits, all from the database; this locks the person's quota row until the money is held ----
+        const estimate = await checkAndEstimate({ userId: me.id, type: me.type, chatId: chat.id, creditsPaused: me.creditsPaused, addsMessage: !body.regenerate, newChars: body.content.length, company, prices });
         let userMessageId: string;
         if (body.regenerate) {
           const last = (await listHistory(chat.id)).findLast((m) => m.role === "user");
@@ -108,6 +107,7 @@ export async function POST(req: Request) {
           await q(`UPDATE chat_messages SET content_blocks=$2::jsonb WHERE chat_messages_id=$1::bigint`, [saved.id, JSON.stringify(buildUserBlocks({ text: body.content, template, fileIds: attached }))]);
         }
         const assistant = await insertMessage({ chatId: chat.id, userId: me.id, role: "assistant", content: "", model: model.model_code, status: "streaming", requestId: body.requestId });
+        await holdReservation({ userId: me.id, type: me.type, model: model.model_code, messageId: assistant.id, requestId: body.requestId, estimate });
         return { userMessageId, assistantId: assistant.id };
       });
     } catch (e) {
@@ -128,13 +128,14 @@ export async function POST(req: Request) {
     if (snap0.teamPrompt.trim()) system.push({ type: "text", text: snap0.teamPrompt, cache_control: { type: "ephemeral", ttl: "1h" } });
     if (snap0.instructions.trim()) system.push({ type: "text", text: `PERSONAL PREFERENCES OF THIS USER\n${snap0.instructions.trim()}` });
     const systemChars = system.reduce((n, b) => n + b.text.length, 0);
-    const startedAt = new Date();
-    const prices = pricesFromRow(model);
 
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
         let acc = "";
         let usage: TokenUsage | null = null;
+        let realCost = 0;
+        let servedModel: string | null = null;
+        let unpriced = false;
         let stopReason: string | null = null;
         let errorMsg: string | null = null;
         const send = (o: unknown) => { try { controller.enqueue(line(o)); } catch { /* the browser went away */ } };
@@ -160,7 +161,10 @@ export async function POST(req: Request) {
           }
           stopReason = final.stop_reason;
           if (final.stop_reason === "refusal") onText("\n\n_I can't help with that request._");
-          usage = usageFromApi(final.usage);
+          // One price per attempt: when a fallback model took over, its tokens are billed at its own prices.
+          const billed = priceAttempts(attemptsFromApi(final), await modelPrices(), prices);
+          usage = billed.usage; realCost = billed.costUsd; servedModel = final.model; unpriced = billed.unpriced.length > 0;
+          if (unpriced) console.error("no price row for model(s)", billed.unpriced, "- billed at the requested model's prices");
         } catch (err) {
           if (!req.signal.aborted) errorMsg = describe(err);
         }
@@ -168,13 +172,13 @@ export async function POST(req: Request) {
         const status = replyStatus({ stopped, errored: !!errorMsg, stopReason });
         // Partial replies still cost tokens: estimate when the provider could not report.
         const est = usage ?? estimatedUsage(systemChars + JSON.stringify(messages).length, acc.length);
-        const costUsd = costOf(est, prices);
+        const costUsd = usage ? realCost : costOf(est, prices);
         const content = errorMsg && !acc ? `> ⚠️ ${errorMsg}` : errorMsg ? `${acc}\n\n> ⚠️ ${errorMsg}` : acc;
         const charged = !!(acc || usage);
         try {
           await finishReply(
             { messageId: turn.assistantId, content, status, stopReason },
-            charged ? { userId: me.id, type: me.type, model: model.model_code, inputTokens: promptTokens(est), outputTokens: est.output, cacheRead: est.cacheRead, cacheWrite5m: est.cacheWrite5m, cacheWrite1h: est.cacheWrite1h, costUsd, startedAt, status: stopped ? "stopped" : errorMsg ? "error" : usage ? "ok" : "estimated" } : null,
+            charged ? { userId: me.id, model: model.model_code, servedModel, usage: est, costUsd, status: stopped ? "stopped" : errorMsg ? "error" : usage && !unpriced ? "ok" : "estimated" } : null,
           );
         } catch (e) { console.error("saving the reply failed", e); }
         if (!stopped) {
@@ -186,6 +190,14 @@ export async function POST(req: Request) {
     });
     return new Response(stream, { headers: NDJSON });
   } catch (e) { return errorResponse(e); }
+}
+
+/** Prices of every model, by model code (a fallback can be answered by any of them). */
+async function modelPrices(): Promise<(code: string) => Prices | undefined> {
+  const rows = await q<Parameters<typeof pricesFromRow>[0] & { model_code: string }>(
+    `SELECT model_code, input_price_per_1m, output_price_per_1m, cache_read_price_per_1m, cache_write_5m_price_per_1m, cache_write_1h_price_per_1m, long_prompt_threshold, long_prompt_multiplier FROM ai_model_master WHERE is_deleted=false`);
+  const map = new Map(rows.map((r) => [r.model_code, pricesFromRow(r)]));
+  return (code) => map.get(code);
 }
 
 function describe(err: unknown): string {
