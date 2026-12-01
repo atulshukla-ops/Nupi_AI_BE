@@ -1,9 +1,15 @@
 /**
- * Static metadata for the seven user types: labels, mascots and accent colours.
- * Colours are expressed as CSS variable names declared in globals.css so that
- * light and dark variants are handled in one place.
+ * Teams ("user types"): labels, mascots and accent colours.
+ *
+ * Seven teams are built in, each with its own mascot artwork and colour. An
+ * admin can rename them and add or remove teams; a team added later borrows
+ * the artwork and colour of one of the seven (its "look"). The live list comes
+ * from the server and is put here by registerTeams(), so USER_TYPES and
+ * USER_TYPE_ORDER always describe the teams that exist now.
+ * Colours are CSS variable names declared in globals.css so that light and
+ * dark variants are handled in one place.
  */
-import type { ModelId, UserType } from "./types";
+import type { ModelId, TeamLook, UserType } from "./types";
 
 export interface UserTypeMeta {
   id: UserType;
@@ -20,11 +26,15 @@ export interface UserTypeMeta {
   defaultModel: ModelId;
   /** CSS custom property holding this type's accent colour. */
   cssVar: string;
+  /** Which built-in artwork and colour the team uses. */
+  look: TeamLook;
 }
 
-export const USER_TYPES: Record<UserType, UserTypeMeta> = {
+/** The seven built-in teams. Their ids double as the names of the seven looks. */
+export const BUILTIN_TYPES: Record<TeamLook, UserTypeMeta> = {
   founder: {
     id: "founder",
+    look: "founder",
     label: "Founder",
     plural: "Founders",
     who: "Founders and leadership",
@@ -38,6 +48,7 @@ export const USER_TYPES: Record<UserType, UserTypeMeta> = {
   },
   legal: {
     id: "legal",
+    look: "legal",
     label: "Legal",
     plural: "Legal",
     who: "Legal team",
@@ -51,6 +62,7 @@ export const USER_TYPES: Record<UserType, UserTypeMeta> = {
   },
   marketing: {
     id: "marketing",
+    look: "marketing",
     label: "Marketing",
     plural: "Marketing",
     who: "Marketing team",
@@ -64,6 +76,7 @@ export const USER_TYPES: Record<UserType, UserTypeMeta> = {
   },
   sales: {
     id: "sales",
+    look: "sales",
     label: "Sales",
     plural: "Sales",
     who: "Sales team",
@@ -77,6 +90,7 @@ export const USER_TYPES: Record<UserType, UserTypeMeta> = {
   },
   hr: {
     id: "hr",
+    look: "hr",
     label: "HR",
     plural: "HR",
     who: "HR team",
@@ -90,6 +104,7 @@ export const USER_TYPES: Record<UserType, UserTypeMeta> = {
   },
   qa: {
     id: "qa",
+    look: "qa",
     label: "QA",
     plural: "QA",
     who: "QA / testing team",
@@ -103,6 +118,7 @@ export const USER_TYPES: Record<UserType, UserTypeMeta> = {
   },
   finance: {
     id: "finance",
+    look: "finance",
     label: "Finance",
     plural: "Finance",
     who: "Finance / accounts team",
@@ -116,15 +132,55 @@ export const USER_TYPES: Record<UserType, UserTypeMeta> = {
   },
 };
 
-export const USER_TYPE_ORDER: UserType[] = [
-  "founder",
-  "legal",
-  "marketing",
-  "sales",
-  "hr",
-  "qa",
-  "finance",
-];
+/** The seven looks, in their usual order. */
+export const LOOKS: TeamLook[] = ["founder", "legal", "marketing", "sales", "hr", "qa", "finance"];
+export const isLook = (v: unknown): v is TeamLook => typeof v === "string" && (LOOKS as string[]).includes(v);
+
+const registry: Record<string, UserTypeMeta> = { ...BUILTIN_TYPES };
+/** A team this browser has not been told about (removed a moment ago, say): shown plainly instead of crashing. */
+const unknownTeam = (id: string): UserTypeMeta => ({ ...BUILTIN_TYPES.qa, id, label: id, plural: id, who: "", tagline: "" });
+
+/** Every team that exists now, by id. Reading an id that is not registered gives a plain stand-in, never undefined. */
+export const USER_TYPES: Record<UserType, UserTypeMeta> = new Proxy(registry, {
+  get: (t, k) => (typeof k !== "string" ? undefined : k in t ? t[k] : /^[a-z][a-z0-9-]*$/.test(k) ? unknownTeam(k) : undefined),
+});
+/** Team ids in display order. Updated in place by registerTeams(). */
+export const USER_TYPE_ORDER: UserType[] = [...LOOKS];
+export const hasTeam = (id: string | null | undefined): id is UserType => !!id && Object.prototype.hasOwnProperty.call(registry, id);
+/** The built-in artwork and colour a team uses. */
+export const lookOf = (type: UserType): TeamLook => USER_TYPES[type].look;
+
+/** What the server sends about a team's name and look (part of TypeSettings). */
+export interface TeamDetails { label?: string; plural?: string; who?: string; mascot?: string; personality?: string; tagline?: string; look?: TeamLook; defaultModel?: ModelId }
+
+/** Fills in a team's details from the built-in team it looks like, for anything the server left blank. */
+export function teamMeta(id: UserType, d: TeamDetails): UserTypeMeta {
+  const look = isLook(d.look) ? d.look : isLook(id) ? id : "qa";
+  const base = BUILTIN_TYPES[look];
+  const own = id === look; // a built-in team falls back to its own wording; an added team only borrows the artwork
+  const label = d.label || (own ? base.label : id);
+  return {
+    id, look, label,
+    plural: d.plural || (own ? base.plural : label),
+    who: d.who || (own ? base.who : `${label} team`),
+    mascot: d.mascot || base.mascot,
+    mascotDescription: base.mascotDescription,
+    personality: d.personality || base.personality,
+    tagline: d.tagline || (own ? base.tagline : ""),
+    accentName: base.accentName,
+    defaultModel: d.defaultModel ?? base.defaultModel,
+    cssVar: base.cssVar,
+  };
+}
+
+/** Replaces the list of teams with what the server sent (keys in display order). */
+export function registerTeams(teams: Record<string, TeamDetails>): void {
+  const ids = Object.keys(teams);
+  if (!ids.length) return;
+  for (const k of Object.keys(registry)) if (!(k in teams)) delete registry[k];
+  for (const id of ids) registry[id] = teamMeta(id, teams[id]);
+  USER_TYPE_ORDER.splice(0, USER_TYPE_ORDER.length, ...ids);
+}
 
 export interface ModelMeta {
   label: string;

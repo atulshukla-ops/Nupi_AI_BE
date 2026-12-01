@@ -6,7 +6,11 @@
  * This file exists in both repositories; change both together.
  */
 
-export type UserType =
+/** A team's id. Seven are built in; admins can add more, so this is any team code the server knows. */
+export type UserType = string;
+
+/** The built-in mascot artwork and colour a team uses. An added team borrows one of these. */
+export type TeamLook =
   | "founder"
   | "legal"
   | "marketing"
@@ -125,6 +129,15 @@ export interface Skill {
 }
 
 export interface TypeSettings {
+  /** Name and look of the team, editable by admins. */
+  label: string;
+  plural: string;
+  who: string;
+  /** The teammate's name. */
+  mascot: string;
+  personality: string;
+  tagline: string;
+  look: TeamLook;
   /** Share of the company monthly credit reserved for this team (USD). */
   monthlyBudgetUsd: number;
   /** No team limit. Explicit: a budget of 0 means no spending. */

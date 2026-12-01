@@ -6,7 +6,7 @@
 import { requireAdmin, errorResponse, HttpError, requestMeta } from "@/server/auth";
 import { q, one, withTransaction } from "@/server/db";
 import { adminUserAction, parseBody, parseId } from "@/server/schemas";
-import { audit, listUsers, loadUserById, toUser, type UserRow } from "@/server/repo";
+import { audit, listUsers, loadUserById, toUser, typeId, type UserRow } from "@/server/repo";
 export const runtime = "nodejs";
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -79,6 +79,7 @@ export async function PATCH(req: Request, { params }: Ctx) {
         break;
       case "team": {
         if (t.type === b.value) throw new HttpError(400, "They are already on that team");
+        const newTeamId = await typeId(b.value); // refuses a team that does not exist or was deleted
         if (t.id === me.id) throw new HttpError(400, "You cannot move yourself to another team");
         if (t.isAdmin) throw new HttpError(400, "An admin must stay on the Founders team. Remove the Admin role first");
         // Founders can use every team's skills and the founder-only models, so only a full admin decides who is one.
@@ -89,7 +90,7 @@ export async function PATCH(req: Request, { params }: Ctx) {
         }
         // Only the person's team changes. Requests already logged keep the team they were spent in,
         // and chats already started keep the team prompt they began with.
-        await q(`UPDATE users_master SET user_type_master_id=(SELECT user_type_master_id FROM user_type_master WHERE type_code=$2), ${stamp} WHERE users_master_id=$1::bigint`, [id, b.value]);
+        await q(`UPDATE users_master SET user_type_master_id=$2::bigint, ${stamp} WHERE users_master_id=$1::bigint`, [id, newTeamId]);
         break;
       }
       case "role": {

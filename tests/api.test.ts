@@ -794,3 +794,70 @@ test("an admin can move a person to another team; skills and spending follow fro
   assert.equal((await move("marketing")).status, 200, "and back again");
   await adminAct(email, "credit", before.user.creditBudgetUsd);
 });
+
+// ---------- teams are editable ----------
+test("an admin can add, rename and delete a team; it works like any other team in between", async () => {
+  type Types = Record<string, { label: string; plural: string; mascot: string; look: string; monthlyBudgetUsd: number; systemPrompt: string; skills: { id: string; name: string }[] }>;
+  const admin = await as("admin@nupipay.com"), member = await as("rahul.verma@nupipay.com");
+  const visitor = (await new Session().json<{ typeSettings: Types }>("GET", "/api/bootstrap")).body.typeSettings;
+  assert.deepEqual(Object.keys(visitor), ["founder", "legal", "marketing", "sales", "hr", "qa", "finance"], "the built-in teams come first, in their usual order");
+  assert.deepEqual([visitor.legal.label, visitor.legal.mascot, visitor.legal.look], ["Legal", "Clause", "legal"], "with their names and looks, for the sign-up page");
+
+  // Only a full admin adds a team.
+  const make = { label: "Risk & Compliance", mascot: "Sentinel", look: "legal", tagline: "Nothing slips through." };
+  assert.equal((await member.json("POST", "/api/admin/types", make)).status, 403);
+  assert.equal((await admin.json("POST", "/api/admin/types", { ...make, look: "dragon" })).status, 400, "a look that does not exist");
+  assert.equal((await admin.json("POST", "/api/admin/types", { ...make, label: "legal" })).status, 400, "a name another team has");
+  assert.equal((await admin.json("POST", "/api/admin/types", { ...make, defaultModel: "claude-fable-5-1" })).status, 400, "the Founders-only model");
+  const made = await admin.json<{ type: string; typeSettings: Types }>("POST", "/api/admin/types", make);
+  assert.equal(made.status, 200, JSON.stringify(made.body));
+  const code = made.body.type;
+  assert.equal(code, "risk-compliance", "its code is made from the name");
+  assert.equal(Object.keys(made.body.typeSettings).at(-1), code, "a new team is listed last");
+  const t = made.body.typeSettings[code];
+  assert.deepEqual([t.label, t.plural, t.mascot, t.look, t.monthlyBudgetUsd, t.systemPrompt, t.skills.length], ["Risk & Compliance", "Risk & Compliance", "Sentinel", "legal", 0, "", 0], "it starts with no budget, prompt or skills");
+
+  // Rename it, give it a prompt, a budget and a skill, like any team.
+  assert.equal((await admin.json("PATCH", `/api/admin/types/${code}`, { label: "Sales" })).status, 400, "cannot take another team's name");
+  const edited = await admin.json<{ typeSettings: Types }>("PATCH", `/api/admin/types/${code}`, { label: "Risk", plural: "Risk", look: "finance", systemPrompt: "You help the risk team.", monthlyBudgetUsd: 5 });
+  assert.equal(edited.status, 200, JSON.stringify(edited.body));
+  assert.deepEqual([edited.body.typeSettings[code].label, edited.body.typeSettings[code].look, edited.body.typeSettings[code].monthlyBudgetUsd], ["Risk", "finance", 5]);
+  const withSkill = await admin.json<{ typeSettings: Types }>("POST", "/api/admin/skills", { type: code, name: "Risk memo", slug: "risk-memo", template: "Write a risk memo about:\n{pasted text}" });
+  assert.equal(withSkill.status, 200, JSON.stringify(withSkill.body));
+  const skillId = withSkill.body.typeSettings[code].skills[0].id;
+  assert.equal((await admin.json("POST", "/api/admin/skills", { type: "no-such-team", name: "x", slug: "x", template: "{pasted text}" })).status, 400);
+
+  // A person moved there uses its prompt and skill, and spends from its budget.
+  const email = "rahul.verma@nupipay.com", id = await userId(email);
+  const limit = (await bootstrap(member)).user.creditBudgetUsd;
+  await adminAct(email, "credit", 2);
+  await adminAct(email, "team", code);
+  assert.equal((await bootstrap(member)).user.type, code);
+  const r = await send(member, { chatId: await newChat(member), content: "vendor onboarding", skillId });
+  assert.equal(r.status, "complete", JSON.stringify(r));
+  const [log] = await rows<{ team: string }>(`SELECT t.type_code AS team FROM ai_request_logs l JOIN user_type_master t ON t.user_type_master_id=l.user_type_master_id WHERE l.chat_messages_id=$1::bigint`, [r.messageId]);
+  assert.equal(log.team, code);
+
+  // Deleting: not while someone is on it, never the Founders team, and only by a full admin.
+  const del = (c: string, who = admin) => who.json<{ typeSettings: Types }>("DELETE", `/api/admin/types/${c}`);
+  assert.match((await del(code)).body.message ?? "", /1 person is still on this team/);
+  assert.equal((await del("founder")).status, 400);
+  assert.equal((await del(code, member)).status, 403);
+  await adminAct(email, "team", "marketing");
+  await adminAct(email, "credit", limit);
+  const gone = await del(code);
+  assert.equal(gone.status, 200, JSON.stringify(gone.body));
+  assert.ok(!(code in gone.body.typeSettings), "the team is no longer listed");
+  assert.equal((await del(code)).status, 404);
+  const [sk] = await rows<{ is_deleted: boolean }>(`SELECT is_deleted FROM skill_master WHERE skill_master_id=$1::bigint`, [skillId]);
+  assert.equal(sk.is_deleted, true, "its skills go with it");
+  const [kept] = await rows<{ n: string }>(`SELECT count(*) AS n FROM ai_request_logs l JOIN user_type_master t ON t.user_type_master_id=l.user_type_master_id WHERE t.type_code=$1`, [code]);
+  assert.ok(Number(kept.n) >= 1, "what was spent in it stays on record");
+
+  // Nobody can join or be moved to a deleted team, and its code is not reused.
+  assert.equal((await admin.json("PATCH", `/api/admin/users/${id}`, { action: "team", value: code })).status, 400);
+  assert.equal((await new Session().json("POST", "/api/auth/dev", { email: "newcomer.one@nupipay.com", type: code })).status, 400);
+  const again = await admin.json<{ type: string }>("POST", "/api/admin/types", make);
+  assert.equal(again.body.type, "risk-compliance-2");
+  assert.equal((await del(again.body.type)).status, 200);
+});

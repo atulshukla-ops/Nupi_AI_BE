@@ -29,7 +29,9 @@ export function parseId(value: string, what = "id"): string {
   return value;
 }
 
-export const userType = z.enum(["founder", "legal", "marketing", "sales", "hr", "qa", "finance"]);
+/** A team code. Teams are rows in user_type_master, so whether one exists is checked against the database where it is used. */
+export const userType = z.string().regex(/^[a-z][a-z0-9-]{1,49}$/, "is not a team");
+const teamLook = z.enum(["founder", "legal", "marketing", "sales", "hr", "qa", "finance"]);
 const modelCode = z.string().min(1).max(100);
 
 // ---------- chat ----------
@@ -81,7 +83,10 @@ export const adminUserAction = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("team"), value: userType }),
 ]);
 export const adminSettings = z.strictObject({ monthlyCreditUsd: money.optional(), dailyMessageCap: z.number().finite().min(1).max(100_000).optional() });
-export const adminTypePatch = z.object({ systemPrompt: z.string().max(100_000).optional(), defaultModel: modelCode.optional(), monthlyBudgetUsd: money.optional(), budgetUnlimited: z.boolean().optional() });
+const teamWords = { label: z.string().trim().min(2).max(60), plural: z.string().trim().min(2).max(60), who: z.string().trim().max(150), mascot: z.string().trim().min(2).max(40), personality: z.string().trim().max(150), tagline: z.string().trim().max(200), look: teamLook };
+export const adminTypePatch = z.object({ systemPrompt: z.string().max(100_000).optional(), defaultModel: modelCode.optional(), monthlyBudgetUsd: money.optional(), budgetUnlimited: z.boolean().optional(), ...z.object(teamWords).partial().shape });
+/** A new team. Its budget starts at $0 and its prompt empty; both are set afterwards like any team's. */
+export const adminTypeCreate = z.strictObject({ label: teamWords.label, plural: teamWords.plural.optional(), who: teamWords.who.optional(), mascot: teamWords.mascot, personality: teamWords.personality.optional(), tagline: teamWords.tagline.optional(), look: teamLook, defaultModel: modelCode.optional() });
 export const adminModelPatch = z.strictObject({ inputPricePer1M: money.optional(), outputPricePer1M: money.optional(), cacheReadPricePer1M: money.optional(), cacheWrite5mPricePer1M: money.optional(), cacheWrite1hPricePer1M: money.optional(), longPromptThreshold: z.number().int().min(1).nullable().optional(), longPromptMultiplier: z.number().min(1).max(100).optional(), founderOnly: z.boolean().optional(), isActive: z.boolean().optional(), compactionTrigger: z.number().int().min(50_000).max(900_000).nullable().optional() });
 const slug = z.string().min(1).max(100);
 const skillFields = { name: z.string().min(1).max(150), slug, description: z.string().max(500), template: z.string().min(1).max(50_000), icon: z.string().max(100), enabled: z.boolean() };

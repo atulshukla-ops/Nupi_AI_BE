@@ -8,7 +8,9 @@ import { q, one, withTransaction } from "./db";
 import type { HistoryRow, StoredBlock } from "./chat/prompt";
 import { MONTH_START } from "./billing/period";
 import { settle, type Settlement } from "./billing/reserve";
-import type { Chat, Message, ModelId, Skill, TypeSettings, UsageEntry, User, UserType } from "@/shared/types";
+import type { Chat, Message, ModelId, Skill, TeamLook, TypeSettings, UsageEntry, User, UserType } from "@/shared/types";
+import { teamMeta } from "@/shared/user-types";
+import { HttpError } from "./errors";
 
 export interface UserRow {
   users_master_id: string; email: string; full_name: string | null; avatar_url: string | null; job_title: string | null; phone: string | null;
@@ -57,7 +59,12 @@ export const loadUserById = (id: string) => one<UserRow>(`${USER_SQL} WHERE u.us
 export const loadUserByEmail = (email: string) => one<UserRow>(`${USER_SQL} WHERE lower(u.email)=lower($1) AND u.is_deleted=false`, [email]);
 export const listUsers = async () => (await q<UserRow>(`${USER_SQL} WHERE u.is_deleted=false ORDER BY u.created_on`)).map(toUser);
 
-export const typeId = async (code: UserType) => (await one<{ id: string }>(`SELECT user_type_master_id AS id FROM user_type_master WHERE type_code=$1`, [code]))!.id;
+/** The row id of a team that exists now. A code that was never a team, or a deleted one, is refused. */
+export const typeId = async (code: UserType) => {
+  const r = await one<{ id: string }>(`SELECT user_type_master_id AS id FROM user_type_master WHERE type_code=$1 AND is_deleted=false`, [code]);
+  if (!r) throw new HttpError(400, "That team does not exist");
+  return r.id;
+};
 export const modelId = async (code: string) => (await one<{ id: string }>(`SELECT ai_model_master_id AS id FROM ai_model_master WHERE model_code=$1 AND is_deleted=false`, [code]))?.id ?? null;
 
 // ---------- settings ----------
@@ -71,14 +78,18 @@ export async function setCompanySetting(key: string, value: string, by: string) 
 }
 
 export async function typeSettings(): Promise<Record<UserType, TypeSettings>> {
-  const types = await q<{ type_code: UserType; system_prompt: string; model_code: string | null; monthly_budget_usd: string; is_unlimited: boolean }>(
-    `SELECT t.type_code, t.system_prompt, m.model_code, t.monthly_budget_usd, t.is_unlimited FROM user_type_master t LEFT JOIN ai_model_master m ON m.ai_model_master_id=t.default_model_id WHERE t.is_deleted=false`);
+  // Keys come out in display order: the seven built-in teams first, then added teams in the order they were made.
+  const types = await q<{ type_code: UserType; type_name: string | null; plural_name: string | null; who: string | null; mascot_name: string | null; personality: string | null; tagline: string | null; look: string | null; system_prompt: string; model_code: string | null; monthly_budget_usd: string; is_unlimited: boolean }>(
+    `SELECT t.type_code, t.type_name, t.plural_name, t.who, t.mascot_name, t.personality, t.tagline, t.look, t.system_prompt, m.model_code, t.monthly_budget_usd, t.is_unlimited
+     FROM user_type_master t LEFT JOIN ai_model_master m ON m.ai_model_master_id=t.default_model_id WHERE t.is_deleted=false ORDER BY t.sort_order, t.user_type_master_id`);
   const skills = await q<{ skill_master_id: string; type_code: UserType; slug: string; skill_name: string; description: string | null; prompt_template: string; icon: string | null; is_enabled: boolean }>(
     `SELECT s.skill_master_id, t.type_code, s.slug, s.skill_name, s.description, s.prompt_template, s.icon, s.is_enabled
      FROM skill_master s JOIN user_type_master t ON t.user_type_master_id=s.user_type_master_id WHERE s.is_deleted=false ORDER BY s.sort_order, s.skill_master_id`);
   const out = {} as Record<UserType, TypeSettings>;
   for (const t of types) {
+    const meta = teamMeta(t.type_code, { label: t.type_name ?? undefined, plural: t.plural_name ?? undefined, who: t.who ?? undefined, mascot: t.mascot_name ?? undefined, personality: t.personality ?? undefined, tagline: t.tagline ?? undefined, look: (t.look ?? undefined) as TeamLook | undefined });
     out[t.type_code] = {
+      label: meta.label, plural: meta.plural, who: meta.who, mascot: meta.mascot, personality: meta.personality, tagline: meta.tagline, look: meta.look,
       monthlyBudgetUsd: Number(t.monthly_budget_usd),
       budgetUnlimited: t.is_unlimited,
       systemPrompt: t.system_prompt,
