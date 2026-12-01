@@ -15,7 +15,7 @@
  * real cost when the reply ends, so parallel requests cannot overshoot a budget.
  *
  * Body (see `chatSend` in src/server/schemas.ts):
- *   { chatId, requestId, model, content, skillId?, fileIds?, replaceFrom?, regenerate? }
+ *   { chatId, requestId, model, content, skillId?, skillIds?, fileIds?, replaceFrom?, regenerate? }
  *   content          = the user's own text; the skill template is applied here, never in the browser
  *   requestId        = idempotency key; the same id sent twice yields one reply and one charge
  *   replaceFrom      = edit: soft-delete that message and everything after it, then send
@@ -108,17 +108,19 @@ export async function POST(req: Request) {
             if (!own) throw new HttpError(404, "Message not found");
             await deleteMessagesFrom(chat.id, body.replaceFrom, me.id);
           }
-          let template: string | null = null;
-          if (body.skillId) {
-            const skill = await loadSkillFor(body.skillId, me.type);
+          // One skill or up to three together; each is checked against the sender's team.
+          const skillIds = [...new Set(body.skillIds ?? (body.skillId ? [body.skillId] : []))];
+          const skills: { name: string; template: string }[] = [];
+          for (const sid of skillIds) {
+            const skill = await loadSkillFor(sid, me.type);
             if (!skill) throw new HttpError(400, "That skill is not available for your team");
-            template = skill.prompt_template;
+            skills.push({ name: skill.skill_name, template: skill.prompt_template });
           }
-          const saved = await insertMessage({ chatId: chat.id, userId: me.id, role: "user", content: body.content, skillId: body.skillId ?? null });
+          const saved = await insertMessage({ chatId: chat.id, userId: me.id, role: "user", content: body.content, skillIds });
           userMessageId = saved.id;
           // Files are stored as references to the person's own uploads; their content is read from our storage on every request.
           const attached = await attachFiles(me.id, saved.id, body.fileIds);
-          await q(`UPDATE chat_messages SET content_blocks=$2::jsonb WHERE chat_messages_id=$1::bigint`, [saved.id, JSON.stringify(buildUserBlocks({ text: body.content, template, fileIds: attached }))]);
+          await q(`UPDATE chat_messages SET content_blocks=$2::jsonb WHERE chat_messages_id=$1::bigint`, [saved.id, JSON.stringify(buildUserBlocks({ text: body.content, skills, fileIds: attached }))]);
         }
         const assistant = await insertMessage({ chatId: chat.id, userId: me.id, role: "assistant", content: "", model: model.model_code, status: "streaming", requestId: body.requestId });
         await holdReservation({ userId: me.id, type: me.type, model: model.model_code, messageId: assistant.id, requestId: body.requestId, estimate });

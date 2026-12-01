@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applySkillTemplate, buildUserBlocks, fileRefIds, FILE_REMOVED_NOTE, replyStatus, toMessages, type Block, type HistoryRow, type StoredBlock } from "./prompt";
+import { applySkillTemplate, applySkillTemplates, buildUserBlocks, fileRefIds, FILE_REMOVED_NOTE, replyStatus, toMessages, type Block, type HistoryRow, type StoredBlock } from "./prompt";
 
 const text = (t: string): Block => ({ type: "text", text: t });
 const ref = (id: string): StoredBlock => ({ type: "file_ref", id });
@@ -21,6 +21,19 @@ test("replacement patterns in the user's text stay literal", () => {
 
 test("a template without the placeholder keeps the user's text", () => {
   assert.equal(applySkillTemplate("Write a LinkedIn post.", "about our launch"), "Write a LinkedIn post.\n\nabout our launch");
+});
+
+test("several skills are given once each, with the text once at the end", () => {
+  const one = [{ name: "Review", template: "Review this contract:\n{pasted text}\nList the risks." }];
+  assert.equal(applySkillTemplates(one, "CLAUSE 1"), applySkillTemplate(one[0].template, "CLAUSE 1"), "one skill reads exactly as before");
+  assert.equal(applySkillTemplates([], "hello"), "hello");
+  const out = applySkillTemplates([...one, { name: "Plain words", template: "Rewrite in plain English." }], "CLAUSE 1 costs $& and $1");
+  assert.match(out, /^Apply these 2 skills together/);
+  assert.ok(out.indexOf("--- Skill 1: Review ---") < out.indexOf("--- Skill 2: Plain words ---"), "in the order picked");
+  assert.ok(out.includes("Review this contract:\n[the text given at the end]\nList the risks."), "each template points to the text instead of repeating it");
+  assert.ok(out.endsWith("--- The text ---\nCLAUSE 1 costs $& and $1"), "the person's text is kept as typed");
+  assert.equal(out.split("CLAUSE 1").length, 2, "and appears once");
+  assert.deepEqual(buildUserBlocks({ text: "CLAUSE 1", skills: one }).at(-1), text(applySkillTemplate(one[0].template, "CLAUSE 1")));
 });
 
 test("user blocks put file references first and the prompt last", () => {

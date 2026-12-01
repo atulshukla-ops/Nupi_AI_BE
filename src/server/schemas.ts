@@ -41,6 +41,8 @@ export const chatSend = z.strictObject({
   /** The user's own text. The skill template is applied on the server. */
   content: z.string().max(200_000).default(""),
   skillId: id.optional(),
+  /** Up to three skills applied together to one message. Takes the place of skillId when given. */
+  skillIds: z.array(id).min(1).max(3).optional(),
   /** Files uploaded through POST /api/files. The server checks they belong to the sender. */
   fileIds: z.array(id).max(10).default([]),
   /** Edit: soft-delete this message and everything after it, then send. */
@@ -75,6 +77,8 @@ export const adminUserAction = z.discriminatedUnion("action", [
   /** No personal limit at all. Setting an amount with "credit" or "approve" switches it off again. */
   z.strictObject({ action: z.literal("unlimited"), value: z.boolean() }),
   z.strictObject({ action: z.literal("role"), value: z.enum(["member", "subadmin", "admin"]) }),
+  /** Move the person to another team. Their earlier spending stays with the team it was spent in. */
+  z.strictObject({ action: z.literal("team"), value: userType }),
 ]);
 export const adminSettings = z.strictObject({ monthlyCreditUsd: money.optional(), dailyMessageCap: z.number().finite().min(1).max(100_000).optional() });
 export const adminTypePatch = z.object({ systemPrompt: z.string().max(100_000).optional(), defaultModel: modelCode.optional(), monthlyBudgetUsd: money.optional(), budgetUnlimited: z.boolean().optional() });

@@ -38,9 +38,27 @@ export function applySkillTemplate(template: string | null | undefined, text: st
   return text ? `${template}\n\n${text}` : template;
 }
 
+export interface SkillPart { name: string; template: string }
+const TEXT_AT_END = "[the text given at the end]";
+
+/**
+ * Several skills on one message. Each template would otherwise wrap the text on its own, so the
+ * text is given once, at the end, and each skill's instructions point to it.
+ */
+export function applySkillTemplates(skills: SkillPart[], text: string): string {
+  if (skills.length === 0) return text;
+  if (skills.length === 1) return applySkillTemplate(skills[0].template, text);
+  const parts = skills.map((s, i) => `--- Skill ${i + 1}: ${s.name} ---\n${s.template.split(PLACEHOLDER).join(TEXT_AT_END).trim()}`);
+  return [
+    `Apply these ${skills.length} skills together to the text given at the end, and give one reply that satisfies all of them. Where two of them ask for different things, follow the one listed first.`,
+    ...parts,
+    `--- The text ---\n${text}`,
+  ].join("\n\n");
+}
+
 /** The stored blocks of a new user turn: file references first, then the prompt text. */
-export function buildUserBlocks(a: { text: string; template?: string | null; fileIds?: string[] }): StoredBlock[] {
-  const prompt = applySkillTemplate(a.template, a.text).trim();
+export function buildUserBlocks(a: { text: string; template?: string | null; skills?: SkillPart[]; fileIds?: string[] }): StoredBlock[] {
+  const prompt = (a.skills?.length ? applySkillTemplates(a.skills, a.text) : applySkillTemplate(a.template, a.text)).trim();
   return [...(a.fileIds ?? []).map((id): FileRef => ({ type: "file_ref", id })), { type: "text", text: prompt || "(see attachment)" }];
 }
 

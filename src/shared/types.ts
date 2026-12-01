@@ -72,8 +72,10 @@ export interface Message {
   createdAt: string;
   rating?: "up" | "down" | null;
   attachments?: Attachment[];
-  /** Set when the message was produced by a prebuilt skill button. */
+  /** Set when the message was produced by a prebuilt skill button. With several skills, the first one. */
   skillId?: string;
+  /** Every skill applied to the message, in the order they were picked (up to three). */
+  skillIds?: string[];
   /** True while the assistant reply is still streaming. */
   streaming?: boolean;
   /** True if the user pressed Stop before the reply finished. */

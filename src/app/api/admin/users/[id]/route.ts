@@ -1,5 +1,5 @@
 /**
- * PATCH { action, value }  action ∈ approve(credit) | reject | active(bool) | pause(bool) | credit(number) | role("member"|"subadmin"|"admin")
+ * PATCH { action, value }  action ∈ approve(credit) | reject | active(bool) | pause(bool) | credit(number) | role("member"|"subadmin"|"admin") | team(type)
  * Admins and sub-admins may do everything here; granting/revoking Admin is limited to admins.
  * DELETE                   soft-deletes the person and ends their sessions
  */
@@ -16,6 +16,16 @@ async function teamRemaining(userId: string) {
       COALESCE((SELECT sum(k.quota_usd) FROM users_master x JOIN user_token_quota k ON k.users_master_id=x.users_master_id AND k.is_deleted=false
                 WHERE x.user_type_master_id=u.user_type_master_id AND x.approval_status='approved' AND x.is_deleted=false AND x.users_master_id<>u.users_master_id),0) AS assigned
     FROM users_master u JOIN user_type_master t ON t.user_type_master_id=u.user_type_master_id WHERE u.users_master_id=$1::bigint`, [userId]);
+  return Math.max(0, Number(r?.budget ?? 0) - Number(r?.assigned ?? 0));
+}
+
+/** What is left to hand out in a team's monthly budget, not counting this person. */
+async function teamRemainingIn(type: string, userId: string) {
+  const r = await one<{ budget: string; assigned: string }>(`
+    SELECT t.monthly_budget_usd AS budget,
+      COALESCE((SELECT sum(k.quota_usd) FROM users_master x JOIN user_token_quota k ON k.users_master_id=x.users_master_id AND k.is_deleted=false
+                WHERE x.user_type_master_id=t.user_type_master_id AND x.approval_status='approved' AND x.is_deleted=false AND x.users_master_id<>$2::bigint),0) AS assigned
+    FROM user_type_master t WHERE t.type_code=$1`, [type, userId]);
   return Math.max(0, Number(r?.budget ?? 0) - Number(r?.assigned ?? 0));
 }
 
@@ -67,6 +77,21 @@ export async function PATCH(req: Request, { params }: Ctx) {
       case "unlimited":
         await q(`UPDATE user_token_quota SET is_unlimited=$2, ${stamp} WHERE users_master_id=$1::bigint AND is_deleted=false`, [id, b.value]);
         break;
+      case "team": {
+        if (t.type === b.value) throw new HttpError(400, "They are already on that team");
+        if (t.id === me.id) throw new HttpError(400, "You cannot move yourself to another team");
+        if (t.isAdmin) throw new HttpError(400, "An admin must stay on the Founders team. Remove the Admin role first");
+        // Founders can use every team's skills and the founder-only models, so only a full admin decides who is one.
+        if (!me.isAdmin && (b.value === "founder" || t.type === "founder")) throw new HttpError(403, "Only an admin can move someone into or out of the Founders team");
+        if (t.status === "approved" && !t.creditUnlimited) {
+          const remaining = await teamRemainingIn(b.value, id);
+          if (t.creditBudgetUsd > remaining + 1e-6) throw new HttpError(400, `Their monthly limit is $${t.creditBudgetUsd.toFixed(0)} but only $${remaining.toFixed(0)} of that team's budget is left to assign. Lower their limit first`);
+        }
+        // Only the person's team changes. Requests already logged keep the team they were spent in,
+        // and chats already started keep the team prompt they began with.
+        await q(`UPDATE users_master SET user_type_master_id=(SELECT user_type_master_id FROM user_type_master WHERE type_code=$2), ${stamp} WHERE users_master_id=$1::bigint`, [id, b.value]);
+        break;
+      }
       case "role": {
         const role = b.value === "admin" ? "Admin" : b.value === "subadmin" ? "SubAdmin" : "Member";
         if (role === "Admin" && t.type !== "founder") throw new HttpError(400, "Only a Founder can be an admin");
@@ -78,7 +103,7 @@ export async function PATCH(req: Request, { params }: Ctx) {
         break;
       }
     }
-    await audit(me.id, `user.${b.action}`, "user", id, { value: b.value ?? null, email: t.email }, ip, device);
+    await audit(me.id, `user.${b.action}`, "user", id, { value: b.value ?? null, email: t.email, ...(b.action === "team" ? { from: t.type } : {}) }, ip, device);
     });
     return Response.json({ user: toUser((await loadUserById(id)) as UserRow), users: await listUsers() });
   } catch (e) { return errorResponse(e); }

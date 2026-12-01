@@ -111,13 +111,13 @@ export async function createChat(userId: string, model: string, ip: string | nul
   return (await loadChat(r!.chat_master_id, userId))!;
 }
 
-interface MsgRow { chat_messages_id: string; chat_master_id: string; role: "user" | "assistant"; content: string; model_code: string | null; skill_master_id: string | null; rating: number | null; is_stopped: boolean; status: string; stop_reason: string | null; created_on: Date; attachments: { id: string; name: string; size: number; mime: string }[] | null }
+interface MsgRow { chat_messages_id: string; chat_master_id: string; role: "user" | "assistant"; content: string; model_code: string | null; skill_master_id: string | null; skill_ids: string[] | null; rating: number | null; is_stopped: boolean; status: string; stop_reason: string | null; created_on: Date; attachments: { id: string; name: string; size: number; mime: string }[] | null }
 const toMessage = (m: MsgRow): Message => ({
   id: m.chat_messages_id, chatId: m.chat_master_id, role: m.role, content: m.content, createdAt: m.created_on.toISOString(),
   rating: m.rating === 1 ? "up" : m.rating === -1 ? "down" : null, stopped: m.is_stopped, status: m.status as Message["status"], stopReason: m.stop_reason, model: (m.model_code ?? undefined) as ModelId | undefined,
-  skillId: m.skill_master_id ?? undefined, attachments: m.attachments ?? undefined,
+  skillId: m.skill_master_id ?? undefined, skillIds: m.skill_ids?.length ? m.skill_ids.map(String) : m.skill_master_id ? [m.skill_master_id] : undefined, attachments: m.attachments ?? undefined,
 });
-const MSG_SQL = `SELECT m.chat_messages_id, m.chat_master_id, m.role, m.content, am.model_code, m.skill_master_id, m.rating, m.is_stopped, m.status, m.stop_reason, m.created_on,
+const MSG_SQL = `SELECT m.chat_messages_id, m.chat_master_id, m.role, m.content, am.model_code, m.skill_master_id, m.skill_ids, m.rating, m.is_stopped, m.status, m.stop_reason, m.created_on,
   (SELECT json_agg(json_build_object('id', a.chat_attachments_id::text, 'name', a.file_name, 'size', a.size_bytes, 'mime', a.mime_type)) FROM chat_attachments a WHERE a.chat_messages_id=m.chat_messages_id AND a.is_deleted=false) AS attachments
   FROM chat_messages m LEFT JOIN ai_model_master am ON am.ai_model_master_id=m.ai_model_master_id`;
 
@@ -126,7 +126,9 @@ export const listMessages = async (chatId: string) =>
 export const loadMessage = async (id: string) => { const r = await one<MsgRow>(`${MSG_SQL} WHERE m.chat_messages_id=$1::bigint`, [id]); return r ? toMessage(r) : null; };
 
 export interface NewMessage {
-  chatId: string; userId: string; role: "user" | "assistant"; content: string; model?: string | null; skillId?: string | null;
+  chatId: string; userId: string; role: "user" | "assistant"; content: string; model?: string | null;
+  /** Skills applied to a user message, in the order picked. */
+  skillIds?: string[];
   /** The stored blocks of this turn (user rows). */
   contentBlocks?: StoredBlock[] | null;
   status?: "streaming" | "complete";
@@ -136,9 +138,9 @@ export interface NewMessage {
 export async function insertMessage(a: NewMessage) {
   return withTransaction(async () => {
     const r = await one<{ chat_messages_id: string }>(
-      `INSERT INTO chat_messages (chat_master_id, role, content, ai_model_master_id, skill_master_id, content_blocks, status, request_id, created_by, created_on)
-       VALUES ($1::bigint,$2,$3,(SELECT ai_model_master_id FROM ai_model_master WHERE model_code=$4 AND is_deleted=false),$5::bigint,$6::jsonb,$7,$8::uuid,$9::bigint,now()) RETURNING chat_messages_id`,
-      [a.chatId, a.role, a.content, a.model ?? null, a.skillId ?? null, a.contentBlocks ? JSON.stringify(a.contentBlocks) : null, a.status ?? "complete", a.requestId ?? null, a.userId]);
+      `INSERT INTO chat_messages (chat_master_id, role, content, ai_model_master_id, skill_master_id, skill_ids, content_blocks, status, request_id, created_by, created_on)
+       VALUES ($1::bigint,$2,$3,(SELECT ai_model_master_id FROM ai_model_master WHERE model_code=$4 AND is_deleted=false),$5::bigint,$10::bigint[],$6::jsonb,$7,$8::uuid,$9::bigint,now()) RETURNING chat_messages_id`,
+      [a.chatId, a.role, a.content, a.model ?? null, a.skillIds?.[0] ?? null, a.contentBlocks ? JSON.stringify(a.contentBlocks) : null, a.status ?? "complete", a.requestId ?? null, a.userId, a.skillIds?.length ? a.skillIds : null]);
     const id = r!.chat_messages_id;
     await q(`UPDATE chat_master SET last_message_on=now(), modified_on=now(), modified_by=$2::bigint WHERE chat_master_id=$1::bigint`, [a.chatId, a.userId]);
     return (await loadMessage(id))!;
@@ -196,8 +198,8 @@ export async function findReplyByRequestId(requestId: string, userId: string) {
 
 /** A skill the person may use: enabled, and on their own team (Founders may use every team's skills). */
 export async function loadSkillFor(skillId: string, type: UserType) {
-  return one<{ skill_master_id: string; prompt_template: string }>(
-    `SELECT s.skill_master_id, s.prompt_template FROM skill_master s JOIN user_type_master t ON t.user_type_master_id=s.user_type_master_id
+  return one<{ skill_master_id: string; skill_name: string; prompt_template: string }>(
+    `SELECT s.skill_master_id, s.skill_name, s.prompt_template FROM skill_master s JOIN user_type_master t ON t.user_type_master_id=s.user_type_master_id
      WHERE s.skill_master_id=$1::bigint AND s.is_deleted=false AND s.is_enabled=true AND ($2='founder' OR t.type_code=$2)`, [skillId, type]);
 }
 

@@ -714,3 +714,83 @@ test("admin changes are checked and logged", async () => {
   const r = await admin.json("PATCH", `/api/admin/users/${await userId("priya.menon@nupipay.com")}`, { action: "credit", value: 100_000 });
   assert.equal(r.status, 400);
 });
+
+// ---------- several skills on one message ----------
+test("up to three of the person's own team's skills can be applied to one message", async () => {
+  const s = await as("priya.menon@nupipay.com");
+  const legal = (await bootstrap(s)).typeSettings.legal.skills;
+  const chat = await newChat(s);
+  const r = await send(s, { chatId: chat, content: "Clause 9.1 allows termination on 30 days notice.", skillIds: [legal[0].id, legal[1].id, legal[1].id] });
+  assert.equal(r.status, "complete", JSON.stringify(r));
+  const [user] = await rows<{ content: string; blocks: { text: string }[]; first: string; ids: string[] }>(`SELECT content, content_blocks AS blocks, skill_master_id AS first, skill_ids AS ids FROM chat_messages WHERE chat_messages_id=$1::bigint`, [r.userMessageId]);
+  assert.equal(user.content, "Clause 9.1 allows termination on 30 days notice.", "the person's own text is what is shown");
+  assert.deepEqual(user.ids.map(String), [legal[0].id, legal[1].id], "both skills are stored once each, in the order picked");
+  assert.equal(user.first, legal[0].id);
+  const prompt = user.blocks.at(-1)!.text;
+  assert.match(prompt, /^Apply these 2 skills together/);
+  assert.ok(prompt.includes(`Skill 1: ${legal[0].name}`) && prompt.includes(`Skill 2: ${legal[1].name}`));
+  assert.equal(prompt.split("Clause 9.1 allows termination").length, 2, "the text is sent once");
+  const shown = (await s.json<{ messages: { role: string; skillId?: string; skillIds?: string[] }[] }>("GET", `/api/chats/${chat}/messages`)).body.messages.find((m) => m.role === "user")!;
+  assert.deepEqual(shown.skillIds, [legal[0].id, legal[1].id]);
+  assert.equal(shown.skillId, legal[0].id);
+  // Regenerate answers the same combined prompt again.
+  assert.equal((await send(s, { chatId: chat, regenerate: true })).status, "complete");
+  // Limits: at most three, and every one must be the sender's to use.
+  assert.equal((await send(s, { chatId: chat, content: "x", skillIds: legal.slice(0, 4).map((k) => k.id) })).http, 400, "four is too many");
+  const salesSkill = (await bootstrap(await as("neha.kapoor@nupipay.com"))).typeSettings.sales.skills[0].id;
+  assert.equal((await send(s, { chatId: chat, content: "x", skillIds: [legal[0].id, salesSkill] })).http, 400, "one skill from another team refuses the whole message");
+  // One skill sent the old way still works and reads the same as before.
+  const old = await send(s, { chatId: await newChat(s), content: "Clause 2", skillId: legal[0].id });
+  const [o] = await rows<{ ids: string[] }>(`SELECT skill_ids AS ids FROM chat_messages WHERE chat_messages_id=$1::bigint`, [old.userMessageId]);
+  assert.deepEqual(o.ids.map(String), [legal[0].id]);
+});
+
+// ---------- moving a person to another team ----------
+test("an admin can move a person to another team; skills and spending follow from then on", async () => {
+  const email = "rahul.verma@nupipay.com";
+  const admin = await as("admin@nupipay.com"), s = await as(email);
+  const id = await userId(email);
+  const before = await bootstrap(s);
+  assert.equal(before.user.type, "marketing");
+  const marketingSkill = before.typeSettings.marketing.skills[0].id, salesSkill = before.typeSettings.sales.skills[0].id;
+  const teamOfLog = async (messageId: string) => (await rows<{ team: string }>(`SELECT t.type_code AS team FROM ai_request_logs l JOIN user_type_master t ON t.user_type_master_id=l.user_type_master_id WHERE l.chat_messages_id=$1::bigint`, [messageId]))[0].team;
+  const oldChat = await newChat(s);
+  const first = await send(s, { chatId: oldChat, content: "before the move" });
+  assert.equal(await teamOfLog(first.messageId!), "marketing");
+
+  const move = (value: string, who = admin, target = id) => who.json<{ user: { type: string } }>("PATCH", `/api/admin/users/${target}`, { action: "team", value });
+  assert.equal((await move("marketing")).status, 400, "already on that team");
+  assert.equal((await move("no-such-team")).status, 400);
+  assert.equal((await s.json("PATCH", `/api/admin/users/${id}`, { action: "team", value: "sales" })).status, 403, "a member cannot move anyone");
+  assert.equal((await move("sales", admin, await userId("admin@nupipay.com"))).status, 400, "an admin stays on the Founders team");
+
+  // Their limit has to fit what the new team has left to hand out.
+  assert.match((await move("sales")).body.message ?? "", /Lower their limit first/);
+  await adminAct(email, "credit", 2);
+  const moved = await move("sales");
+  assert.equal(moved.status, 200, JSON.stringify(moved.body));
+  assert.equal(moved.body.user.type, "sales");
+  const [log] = await rows<{ action: string; details: unknown }>(`SELECT action, to_jsonb(a) AS details FROM admin_audit_log a ORDER BY admin_audit_log_id DESC LIMIT 1`);
+  assert.equal(log.action, "user.team");
+  assert.ok(JSON.stringify(log.details).includes("marketing") && JSON.stringify(log.details).includes("sales"), "the log says from where to where");
+
+  assert.equal((await bootstrap(s)).user.type, "sales", "the person sees the new team without signing in again");
+  const chat = await newChat(s);
+  const withSkill = await send(s, { chatId: chat, content: "after the move", skillId: salesSkill });
+  assert.equal(withSkill.status, "complete", JSON.stringify(withSkill));
+  assert.equal(await teamOfLog(withSkill.messageId!), "sales", "new spending counts against the new team");
+  assert.equal(await teamOfLog(first.messageId!), "marketing", "earlier spending stays where it was spent");
+  assert.equal((await send(s, { chatId: chat, content: "x", skillId: marketingSkill })).http, 400, "the old team's skills are no longer theirs");
+  assert.equal((await send(s, { chatId: oldChat, content: "still mine" })).status, "complete", "earlier chats still open and work");
+
+  // The same check against a team with nothing left.
+  const [{ budget }] = await rows<{ budget: string }>(`SELECT monthly_budget_usd AS budget FROM user_type_master WHERE type_code='qa'`);
+  await db.query(`UPDATE user_type_master SET monthly_budget_usd=1 WHERE type_code='qa'`);
+  const tight = await move("qa");
+  await db.query(`UPDATE user_type_master SET monthly_budget_usd=$1 WHERE type_code='qa'`, [budget]);
+  assert.equal(tight.status, 400);
+  assert.match(tight.body.message ?? "", /Lower their limit first/);
+
+  assert.equal((await move("marketing")).status, 200, "and back again");
+  await adminAct(email, "credit", before.user.creditBudgetUsd);
+});
