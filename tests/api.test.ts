@@ -48,7 +48,7 @@ async function as(email: string): Promise<Session> {
   sessions.set(email, s);
   return s;
 }
-interface Bootstrap { user: { id: string; email: string; type: string; creditBudgetUsd: number }; typeSettings: Record<string, { systemPrompt: string; skills: { id: string; slug: string }[] }>; usage: { costUsd: number; inputTokens: number }[]; chats: unknown[]; users: { id: string; email: string }[] }
+interface Bootstrap { user: { id: string; email: string; type: string; creditBudgetUsd: number }; typeSettings: Record<string, { systemPrompt: string; skills: { id: string; slug: string; name: string; template: string; enabled: boolean }[] }>; usage: { costUsd: number; inputTokens: number }[]; chats: unknown[]; users: { id: string; email: string }[] }
 const bootstrap = async (s: Session) => (await s.json<Bootstrap>("GET", "/api/bootstrap")).body;
 const newChat = async (s: Session, model = SONNET) => {
   const r = await s.json<{ chat: { id: string } }>("POST", "/api/chats", { model });
@@ -105,6 +105,21 @@ test("sign-in attempts from one address are limited", async () => {
   for (let i = 0; i < 12; i++) codes.push((await new Session().req("POST", "/api/auth/dev", { email: "not-an-email" }, { "x-forwarded-for": "198.51.100.77" })).status);
   assert.deepEqual(codes.slice(0, 10), Array(10).fill(400));
   assert.deepEqual(codes.slice(10), [429, 429]);
+});
+
+test("what skills and team prompts tell the model is sent only to admins", async () => {
+  const hidden = (b: Bootstrap) => Object.values(b.typeSettings).every((t) => t.systemPrompt === "" && t.skills.every((k) => k.template === "" && k.enabled));
+  const visitor = await bootstrap(new Session());
+  assert.equal(visitor.user, null);
+  assert.ok(visitor.typeSettings.legal.skills.length > 0 && visitor.typeSettings.legal.skills[0].name, "the sign-up page still gets skill names");
+  assert.ok(hidden(visitor), "a visitor who is not signed in gets no template or prompt text");
+  assert.ok(hidden(await bootstrap(await as("priya.menon@nupipay.com"))), "nor does a member, even for their own team");
+  const admin = await bootstrap(await as("admin@nupipay.com"));
+  assert.ok(admin.typeSettings.legal.systemPrompt.length > 0 && admin.typeSettings.legal.skills[0].template.length > 0, "an admin gets both, to edit them");
+  // A member can still use a skill: the server applies the template.
+  const s = await as("priya.menon@nupipay.com");
+  const r = await send(s, { chatId: await newChat(s), content: "the clause text", skillId: visitor.typeSettings.legal.skills[0].id });
+  assert.equal(r.status, "complete", JSON.stringify(r).slice(0, 300));
 });
 
 test("a member sees their own data and no hidden prompts; admin routes are closed to them", async () => {

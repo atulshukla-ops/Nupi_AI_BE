@@ -5,17 +5,20 @@ export const runtime = "nodejs";
 export async function GET() {
   try {
     const user = await currentUser();
-    // Team settings are public (skills, budgets, default model) so the sign-up page can show them;
-    // the hidden system prompts go only to admins.
+    // The sign-up page shows each team's skills by name, so names, descriptions and icons are public.
+    // What a skill or a team actually tells the model (the skill templates and the team prompts) goes only
+    // to admins: the server applies templates itself, so no one else's browser ever needs them.
     const publicTypes = async (full: boolean) => {
       const t = await typeSettings();
       if (full) return t;
-      for (const k of Object.keys(t) as (keyof typeof t)[]) t[k] = { ...t[k], systemPrompt: "" };
+      for (const k of Object.keys(t) as (keyof typeof t)[]) {
+        t[k] = { ...t[k], systemPrompt: "", skills: t[k].skills.filter((s) => s.enabled).map((s) => ({ ...s, template: "" })) };
+      }
       return t;
     };
     if (!user) return Response.json({ user: null, company: await companySettings(), typeSettings: await publicTypes(false) });
-    const admin = user.isAdmin || user.isSubAdmin;
     const approved = user.status === "approved" && user.active;
+    const admin = approved && (user.isAdmin || user.isSubAdmin);
     const [company, types, chats, usage, users, snap] = await Promise.all([
       companySettings(),
       publicTypes(admin),
